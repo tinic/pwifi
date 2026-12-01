@@ -35,8 +35,8 @@ Addresses (we've replaced the actual IDs with placeholders here):
   - In monitor frames, it is a per-camera ID (see "Link setup and keep-alive").
 - **addr2:** `[n][role] PP PP PP PP`, where:
   - `n` is a small counter in the top nibble;
-  - `role` is `50` for video, `30` for filler, `90` for status;
-  - `PP PP PP PP` is a 4-byte pair ID shared by the camera and monitor.
+  - `role` is `30` for filler, `50` for video and `90` for camera status frames, and `a0` for the monitor's own frames;
+  - `PP PP PP PP` is a 4-byte pair ID shared by the camera and monitor. In the monitor's broadcast discovery frames it is zero.
 - **addr3:** `BK7231` (camera) or `MR6612` (monitor).
 
 The 802.11 retry bit is never set. Lost data is resent at the application level; see "Retransmissions" below.
@@ -165,6 +165,62 @@ The monitor runs the link; the camera only answers. Read from captures in which 
 - Body +4 echoes the monitor's down-counter.
 - Bytes +14 and +15 step from `01 00` to `03 01`, then `03 03`.
 - Byte +13 was `02` after a long silence and `09` otherwise; its meaning is unknown.
+
+## Emulating the monitor
+
+The monitor's 148-byte frame *is* the link layer. A camera needs nothing else to link and stream, so sending those frames is enough to run a camera without the original monitor. What follows was measured by replaying recorded frames on a Raspberry Pi with an MT7601U in monitor mode, and then generating them live; see [monitor-emulation.md](monitor-emulation.md) for what that experiment achieved and where it stops.
+
+### The frame
+
+Management subtype 11 (`b0 00`), 148 bytes including the 24-byte header:
+
+| Offset | Meaning |
+|---|---|
+| 2 | duration: `01 3a` on the 712 µs copy, `00 3c` on the 800 µs copy |
+| 4 | addr1: the per-camera ID this camera answers to (see "Link setup and keep-alive") |
+| 10 | addr2: `[n] a0 PP PP PP PP`; `n` steps by `10` every poll cycle |
+| 16 | addr3 `MR6612` |
+| 22 | sequence control, always `00 00` |
+
+Body, 124 bytes, offsets counted from byte 24. The `searching` column applies before a camera answers, the `linked` column once it is linked:
+
+| Offset | Meaning | searching | linked |
+|---|---|---|---|
+| +0 | u32 counter, +1 per poll cycle | 1, 2, 3 … | continues |
+| +4 | slot: `c0`…`c3`, low nibble = slot number | | |
+| +5 | `01` once the camera has been heard | `00` | `01` |
+| +6 | u16 | `00 00` | `fe 0f` |
+| +8 | u16 | `00 00` | `00 10` |
+| +10 | u16: µs until the camera's reply window | 4984 … 800 | 712 / 800 |
+| +12 | four bytes, zero | | |
+| +16 | u16 | `55 05` | `55 15` |
+| +20 | u32 µs timer | runs | runs |
+| +24 | `0d 00 00 50` | | |
+| +28 | link state (see above) | `00` | `03` |
+| +30 | `0d` searching, `8d` linked | `0d` | `8d` |
+| +32 | u32 down-counter, echoed by the camera | | |
+| +36 | `d0 02 00 05`: 720 and 1280, the video size | | |
+| +40 | `ff`, then a small counter at +41, then `0a ff` | | |
+| +44 | u16 acknowledgement counter | | |
+| +46 | u16 acknowledgement counter | | |
+
+The broadcast discovery frames that start a session use addr1 `01:00:00:00:00:00`, a pair ID of zero in addr2, and slot `c0`.
+
+### Timing
+
+- **Two copies per poll.** Once linked, the 712 µs copy goes out first, the 800 µs copy about 0.6 ms later. They share the +0 counter and the `n` nibble.
+- **Cadence.** A linked slot is polled every ~7 ms, two frames each: ~240 frames/s, which is what the original monitor does. While searching, the four slots go round-robin, one slot every 14 ms.
+- **CTS before the reply window.** About 1 ms after the 800 µs copy the monitor sends a CTS to the camera, with a duration of roughly 354 µs, which reserves the medium for the reply. In the one capture available its address was the camera's addr1 with the lowest bit of the first octet cleared (e.g. `…:24` for a `…:25` addr1); whether that clearing is intentional is not known.
+
+### What the camera answers with
+
+- **Status, 96 bytes**, addr2 role `90`: body +4 echoes the monitor's +32 down-counter; bytes +12…15 walk `01 00` → `03 01` → `03 03` as it links. Its addr1 is the monitor's own ID, not the per-camera addr1 the monitor uses.
+- **Video, 552/1064/1576 bytes**, addr2 role `50`, and **filler, 552 bytes**, role `30`; both described under "Video packets".
+
+### What an emulator has to get right
+
+- **The acknowledgement counters at +44 and +46 must advance with what was received.** With them frozen, the camera keeps answering polls but its video output collapses: in one 21-second test only 1533 of 4669 large camera frames carried a parsable block, 3066 carried payloads that were not blocks at all, and the parsable frames covered only 117 distinct units — so no key frame ever completed. In a real session about 99% of video frames parse. Driving the counters from the receiver's count is the next step; whether they count packets, 512-byte units or frames is not yet pinned down.
+- **The camera latches its link state.** After a session ends it sits at +14…15 = `00 03` and ignores further polls, even a byte-for-byte replay of a power-on that worked earlier. It accepts a new session after several minutes with no monitor on the air (30 s was not enough), or after a power cycle. A camera that boots with no monitor present — the normal case here — links immediately.
 
 ## Status frames (summary)
 

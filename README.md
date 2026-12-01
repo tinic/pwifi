@@ -82,14 +82,15 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
   - It runs the radio link: it acknowledges what it received, and the camera resends what was lost.
   - Tested: unplug the monitor and the camera goes silent at once. It resumes when the monitor comes back.
   - The camera only ever transmits in reply windows that the monitor hands out; see "Link setup and keep-alive" in [docs/protocol.md](docs/protocol.md).
-  - This project only listens. See [docs/truck-setup.md](docs/truck-setup.md).
+  - The shipped receiver only listens. See [docs/truck-setup.md](docs/truck-setup.md).
+  - An experimental monitor emulator does bring a camera up without the screen, but the picture goes stale; see [docs/monitor-emulation.md](docs/monitor-emulation.md).
 - **Missed packets turn the picture grey.**
   - The camera sends a full picture only about every 15 seconds; every other frame is a small update to the previous one.
   - If the sniffer misses a frame that the real monitor got, the updates that follow have nothing to build on, so the picture goes grey with moving outlines until the next full picture.
   - Key frames are hit hardest: in a 3-minute test with two dongles merged, 4 of 13 key frames came out incomplete, against 2 of about 5,400 other frames.
   - A better antenna, a shorter distance, or two adapters merged together helps; see "What a listener loses" in [docs/protocol.md](docs/protocol.md).
 - **Only tested with one camera paired.** The monitor has four camera slots and the Pi receiver separates cameras by pair ID, but only one camera has been tried.
-- **Receive only.** This never transmits, so it can't change channels, request a key frame, or control the camera.
+- **Receive only (today).** The shipped code never transmits, so it can't change channels, request a key frame, or control the camera. Emulating the monitor is experimental; see [docs/monitor-emulation.md](docs/monitor-emulation.md).
 
 ## Roadmap
 
@@ -108,6 +109,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 - [ ] Show "monitor off: no camera link" in the web app
 - [ ] Test the web app on more phones and tablets (H.265 support differs between browsers)
 - [x] Find out what the camera does when its original monitor is off: it stops sending
+- [ ] Emulate the monitor so a camera runs without the vendor screen. A camera links and streams, but the acknowledgement loop is unfinished ([monitor-emulation.md](docs/monitor-emulation.md)).
 
 ## Repository layout
 
@@ -119,6 +121,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 | `tools/monitor_ch14.sh` | Puts a WiFi adapter into monitor mode on channel 14 |
 | `tools/sdr/` | SDR tools used during the investigation (Pluto capture, 802.11a/g decoder) |
 | `docs/protocol.md` | The air protocol and video packet format |
+| `docs/monitor-emulation.md` | Standing in for the monitor to run a camera without the vendor screen (research note) |
 | `docs/capture-setup.md` | Adapter setup, tested adapters, troubleshooting |
 | `docs/hardware.md` | Chips, flash layout, firmware notes |
 | `docs/sdr.md` | How this was figured out with an SDR |
