@@ -1,0 +1,120 @@
+# The pWiFi air protocol (VEKOOTO VK7Pro)
+
+This is what the camera and monitor send over the air, as far as we have worked it out. Everything here was read from real captures. Where a field's meaning is a guess, it says so.
+
+All multi-byte numbers are little-endian. Offsets in the tables count from the start of the 802.11 frame *body* (after the 24-byte 802.11 header) unless a table says otherwise.
+
+## Radio layer: ordinary WiFi
+
+"pWiFi" is the name Mars Semiconductor uses for this link. Despite the name, there is nothing proprietary at the radio level:
+
+- **Standard IEEE 802.11b/g frames.** Any WiFi chip in monitor mode can receive them, if it can tune to the right channel.
+- **Video is on channel 14 (2484 MHz).** Channel 14 is legal only in Japan, so most WiFi gear never listens there. That is probably the main reason nobody had looked at this before.
+- **Control traffic is also on channel 11 (2462 MHz).** We saw the same small status frames there, but no video.
+- **No beacons, no association, no encryption.** The two devices just send data frames to each other's address.
+- **Rates.** Video uses OFDM at 18, 24 and 36 Mb/s. Status frames go out twice, once as CCK at 5.5 Mb/s and once as OFDM at 6 Mb/s.
+
+The camera's radio is a Beken BK7231N (marked "MR7917A"). It identifies itself in every frame: **addr3 is the ASCII text `BK7231`**. The monitor's frames carry `MR6612` in the same place. Look for those two strings first if you think you have the same hardware.
+
+## Frames you will see on channel 14
+
+Rates measured over 15 seconds with one camera paired and streaming:
+
+| What | 802.11 type | Length (incl. header, no FCS) | Rate | Per second |
+|---|---|---|---|---|
+| Camera status | Data (`08 00`) | 96 | 5.5 CCK + 6 OFDM | ~130 each |
+| Monitor status / ACK | Mgmt subtype 11 (`b0 00`) | 148 | 5.5 CCK + 6 OFDM | ~130 each |
+| Clear-to-send from the monitor | Control (CTS) | 10 | 1 | ~200 |
+| Filler | Data | 552 | 18/24/36 | ~210 |
+| **Video** | Data | 552, 1064 or 1576 | 18/24/36 | ~30–60 |
+
+Addresses (we've replaced the actual IDs with placeholders here):
+
+- **addr1:** the monitor's 6-byte ID. It also appears in the camera's flash, in the pairing record.
+- **addr2:** `[n][role] PP PP PP PP`, where:
+  - `n` is a small counter in the top nibble;
+  - `role` is `50` for video, `30` for filler, `90` for status;
+  - `PP PP PP PP` is a 4-byte pair ID shared by the camera and monitor.
+- **addr3:** `BK7231` (camera) or `MR6612` (monitor).
+
+The 802.11 retry bit is never set. Lost data is resent at the application level; see "Retransmissions" below.
+
+## Video packets
+
+A video packet is a Data frame from the camera (`addr3 = BK7231`) whose body is at least 512 bytes and has `c0 c0` at body offset 8. If those bytes are `c0 00` instead, the frame is filler: it holds copies of status records and no video.
+
+### Transport header (16 bytes, body offset 0)
+
+| Offset | Size | Meaning |
+|---|---|---|
+| 0 | u16 | **Unit number** of the first 512-byte unit in this packet. Wraps at 2048. |
+| 2 | 2 | Always `69 72` ("ir") |
+| 4 | u16 | Last unit number in this packet (in original transmissions) |
+| 6 | u16 | Unit number just after the end of the current burst |
+| 8 | 2 | `c0 c0` = video, `c0 00` = filler |
+| 10 | u16 | Unknown (decreases through a burst) |
+| 12 | u16 | `ff ff` in original transmissions, a small number in retransmissions |
+| 14 | u16 | Unknown |
+
+The rest of the body is a whole number of **512-byte units**, which is why the body is 528, 1040 or 1552 bytes (16 + 1, 2 or 3 × 512). The unit number is the stream position. Order packets by it, not by arrival time, because retransmissions arrive late.
+
+### `rdhM` blocks (body offset 16, then every block boundary)
+
+Each block starts with a 16-byte header and occupies `ceil((16 + length) / 512)` units. A packet holds one or more blocks. A large block can span all 3 units of a packet, while small frames such as VPS/SPS/PPS each get their own unit in the same packet.
+
+| Offset in block | Size | Meaning |
+|---|---|---|
+| 0 | 4 | `72 64 68 4d`, i.e. the 32-bit value `'Mhdr'` |
+| 4 | u16 | Payload length in bytes |
+| 6 | u16 | Block counter |
+| 8 | u32 | Timestamp |
+| 12 | 4 | Not written by the packetizer; ignore (it is stale memory, not a checksum) |
+| 16 | n | Payload |
+
+The camera firmware builds these blocks in a ring buffer. The function is at offset `0x560d8` of the decompressed app (see [hardware.md](hardware.md)): it writes the magic, length, counter and timestamp, then copies the optional 16-byte frame header followed by the data.
+
+### Frame header (first 16 bytes of the first block of each video frame)
+
+| Offset | Size | Meaning |
+|---|---|---|
+| 0 | 4 | `cc 99 66 33` = ordinary frame, `cc 99 66 44` = key frame (IDR) |
+| 4 | u8 | Flags (always 0 so far) |
+| 5 | u24 | Frame size in bytes (the H.265 data that follows, across all blocks) |
+| 8 | u32 | Timestamp in µs (steps by ~33,333 per frame, so 30 fps) |
+| 12 | u32 | Frame counter |
+
+After the header comes the frame's **H.265 data in Annex-B format** (it starts with `00 00 00 01`). Following blocks carry the rest of the frame until `size` bytes have been collected.
+
+### The video itself
+
+- **H.265 / HEVC Main profile, 1280×720, 30 fps.** The encoder is the Fullhan "HHE" core in the camera SoC.
+- **One key frame (IDR) roughly every 15 seconds.** All other frames are P-frames, each referring to the previous one.
+- **Parameter sets** (VPS, SPS, PPS) are sent as three tiny separate "frames" right before every IDR. A decoder can start at any VPS.
+- **Bitrate** is roughly 70 kB per IDR plus 200–500 bytes per P-frame for a static scene, so well under 1 Mbit/s.
+
+Because each P-frame depends on the one before it, **one lost frame damages everything until the next IDR**. A decoder that conceals errors shows a grey picture with moving outlines. ffmpeg does this with `-flags2 +showall`; without that flag it drops the frames altogether.
+
+### Retransmissions
+
+The monitor acknowledges what it receives in its 148-byte status frames (its acknowledgement counters appear to be the two u16 values at body offset 0x2c). The camera resends missing units in new packets that use the same unit number.
+
+We saw a resent unit whose payload differed from the first copy in 3 bytes, even though both copies had a valid 802.11 FCS. So the first copy can be corrupt before it ever reaches the radio. **When the same unit arrives twice, keep the newest copy.** `pwifi_extract.py` does this.
+
+## Status frames (summary)
+
+These are not needed to get video, but they are useful for anyone going further. The interpretations are tentative.
+
+**Camera status (Data, 72-byte body)**:
+- a u32 that echoes the monitor's down-counter;
+- a type byte with a u16;
+- the magic `78 56 34 12`;
+- the current video frame number (u8);
+- a 24-bit µs timestamp;
+- the firmware version string `V0.33-250220`.
+
+**Monitor status (Mgmt subtype 11, 124-byte body)**:
+- a frame counter, a µs up-counter and a down-counter;
+- the bytes `d0 02 00 05`, which read as 720 and 1280 (the video size);
+- the video frame number;
+- two u16 packet counters that rise with the video data rate;
+- something that looks like a selective-ACK bitmap.

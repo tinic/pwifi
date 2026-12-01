@@ -1,0 +1,9 @@
+*.pcap
+*.pcapng
+*.cf32
+*.h265
+*.h264
+*.mp4
+*.bin
+*.BIN
+__pycache__/
