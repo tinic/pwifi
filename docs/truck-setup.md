@@ -27,9 +27,20 @@ In this system the monitor is not just a screen. It runs the link: about 130 tim
 
 **Tested: when the monitor is unplugged, the camera stops transmitting within seconds.** The Pi then hears nothing at all on channel 14. When the monitor gets power again, the camera reconnects on its own and the Pi picks the video back up without any action.
 
-Replacing the monitor entirely would mean the Pi *transmitting* on channel 14 (2484 MHz). That frequency is outside the 2.4 GHz band licence-exempt radios may use in the US, Canada and Europe (2400–2483.5 MHz). This project does not do it.
+**Why the Pi can't take over.**
+- The camera never transmits on its own. It only answers the monitor's polls; see "Link setup and keep-alive" in [protocol.md](protocol.md).
+- Replacing the monitor would therefore mean the Pi *transmitting* on channel 14 (2484 MHz).
+- That frequency is outside the 2.4 GHz band licence-exempt radios may use in the US, Canada and Europe (2400–2483.5 MHz).
+- The original monitor is the certified device for that link; a home-built transmitter is not. This project does not transmit.
 
-Practical setup: put the original monitor somewhere out of sight with power (glovebox, under a seat, or near the Pi), and use the tablet for viewing.
+**Practical setup:**
+- Put the original monitor out of sight (in the bed next to the Pi, behind a seat, or in the glovebox).
+- Wire it to the same switched 12 V feed as the Pi, so both come on with the ignition.
+- Use the tablet for viewing.
+- After power-on the monitor reconnects to the camera within 0.1–4 s.
+- **Not tested yet:** whether the monitor keeps the link up with its LCD disconnected. That would save power and space.
+
+**If the goal is to get rid of the original monitor altogether:** the only legal route is a camera system that works on licence-exempt channels. The recording, PiP, multi-camera and web parts of this project would carry over; only the receiver would change.
 
 ## Hardware
 

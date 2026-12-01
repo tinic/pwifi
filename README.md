@@ -86,9 +86,9 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 - **Missed packets turn the picture grey.**
   - The camera sends a full picture only about every 15 seconds; every other frame is a small update to the previous one.
   - If the sniffer misses a frame that the real monitor got, the updates that follow have nothing to build on, so the picture goes grey with moving outlines until the next full picture.
-  - With an MT7601U a few metres away we miss about 1.4% of packets, so this happens now and then.
-  - A better antenna, a shorter distance, or two adapters merged together helps.
-- **Only tested with one camera paired.** With several cameras each will have its own address, and the extractor will need to separate them.
+  - Key frames are hit hardest: in a 3-minute test with two dongles merged, 4 of 13 key frames came out incomplete, against 2 of about 5,400 other frames.
+  - A better antenna, a shorter distance, or two adapters merged together helps; see "What a listener loses" in [docs/protocol.md](docs/protocol.md).
+- **Only tested with one camera paired.** The monitor has four camera slots and the Pi receiver separates cameras by pair ID, but only one camera has been tried.
 - **Receive only.** This never transmits, so it can't change channels, request a key frame, or control the camera.
 
 ## Roadmap
@@ -101,6 +101,11 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 - [x] Streaming server: H.265 as-is, plus an on-demand H.264 copy (MediaMTX)
 - [x] Web app for tablet/phone/laptop: live view, PiP, grid, recordings, guide lines
 - [x] Raspberry Pi packaging: systemd services, access point, one-command install (`pi/install.sh`)
+- [x] Work out how the monitor starts and keeps the link (four camera slots, reply-window polling; [protocol.md](docs/protocol.md))
+- [x] Measure what a listener loses with one and two dongles ([protocol.md](docs/protocol.md))
+- [ ] Recover more of broken key frames (partial decode, combining damaged copies)
+- [ ] Check whether the monitor keeps the link with its LCD disconnected
+- [ ] Show "monitor off: no camera link" in the web app
 - [ ] Test the web app on more phones and tablets (H.265 support differs between browsers)
 - [x] Find out what the camera does when its original monitor is off: it stops sending
 

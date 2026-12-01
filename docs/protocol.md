@@ -102,6 +102,35 @@ The monitor acknowledges what it receives in its 148-byte status frames (its ack
 
 We saw a resent unit whose payload differed from the first copy in 3 bytes, even though both copies had a valid 802.11 FCS. So the first copy can be corrupt before it ever reaches the radio. **When the same unit arrives twice, keep the newest copy.** `pwifi_extract.py` does this.
 
+### What a listener loses (measured)
+
+We captured 180 s on two dongles at the same time, a few metres from the camera:
+- an MT7601U and an AIC8800D80;
+- one camera, one monitor, mostly still scene;
+- each capture fed separately, and both merged by timestamp, through the same reassembler the Pi uses.
+
+| Input | Units lost | Key frames (IDR) complete / incomplete | P-frames complete / incomplete |
+|---|---|---|---|
+| MT7601U alone | 324 | 4 / 9 | 5184 / 2 |
+| AIC8800D80 alone | 975 | 0 / 10 | 4769 / 5 |
+| Both merged | 60 | 9 / 4 | 5387 / 2 |
+
+What this shows:
+- **Losses hit key frames much more than other frames.**
+  - A key frame spans tens of 512-byte units sent back to back, and losing any one of them breaks it.
+  - Even with two dongles merged, about a third of key frames came out incomplete.
+  - Every frame up to the next key frame depends on that one, so this is the main cause of long grey periods, up to 30 s.
+- **Waiting longer for resent units recovers nothing.** Results were identical with hold windows of 0.1, 0.4 and 1.0 s. When the camera does resend a unit, the copy arrives within 16 ms.
+- **A single listener rarely sees a resend:** 28 units in 180 s on the MT7601U.
+  - Resends go out only for what the *monitor* missed. A unit the monitor got but we didn't is never sent again.
+  - So a second or better-placed dongle is the main lever for a listener.
+- **The same packet heard twice is not a resend.** With two dongles, each packet arrives twice; counters must not take those duplicates for resends.
+
+Ideas not yet tested:
+- decode the part of a broken key frame before the gap instead of dropping it whole;
+- combine damaged (bad-FCS) copies of the same packet from two dongles;
+- check whether key frames are sent at a faster, more fragile rate.
+
 ## Link setup and keep-alive
 
 The monitor runs the link; the camera only answers. Read from captures in which the monitor was power-cycled several times while the camera stayed on.
