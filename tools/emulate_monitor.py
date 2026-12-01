@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""emulate_monitor: pretend to be the VEKOOTO VK7Pro monitor.
+
+The camera is a slave: it never transmits on its own, it only answers polls that
+the monitor (addr3 MR6612) sends into per-camera reply windows. This tool sends
+those polls, and the CTS that grants each window, so a camera links and starts
+streaming with its original monitor switched off.
+
+THIS TRANSMITS. Channel 14 is only licence-exempt in Japan, and an emulator
+collides with a real monitor, so use it only with the vendor screen off and only
+where you are allowed to transmit. Research tool: it is not part of the receiver.
+
+Modes:
+
+    # watch what the camera answers, without transmitting
+    sudo python3 emulate_monitor.py --iface wlan1 listen --seconds 10
+
+    # resend a recorded monitor power-on (the safest first test)
+    sudo python3 emulate_monitor.py --iface wlan1 --pcap capture.pcap replay --from 0 --to 6
+
+    # same, then keep the camera polled and acknowledged (needs ~/startcap/ch14.pcap
+    # for the frame templates, and the camera's addr1)
+    sudo python3 emulate_monitor.py --iface wlan1 --pcap capture.pcap replay \
+         --from 0 --to 6 --stream 60 --camera aa:bb:cc:dd:ee:ff --rx wlan3
+
+    # search, link and keep alive, reacting to the camera instead of a script
+    sudo python3 emulate_monitor.py --iface wlan1 --pcap capture.pcap link \
+         --camera aa:bb:cc:dd:ee:ff --rx wlan3 --seconds 120
+
+Frames are injected as radiotap + 802.11 through a mac80211 monitor interface
+that is already up on 2484 MHz. Needs root. The camera's per-camera addr1 and
+pair ID come from a capture of a working link; keep those captures private.
+"""
+import argparse
+import os
+import socket
+import struct
+import sys
+import time
+
+ETH_P_ALL = 0x0003
+RADIOTAP_RATE = 1 << 2
+RADIOTAP_FLAGS = 1 << 1
+
+
+def radiotap(rate=None, flags=0):
+    """Minimal transmit radiotap header: flags + optional rate."""
+    present = 0
+    body = b''
+    if flags:
+        present |= RADIOTAP_FLAGS
+        body += struct.pack('<B', flags)
+    if rate:
+        present |= RADIOTAP_RATE
+        body += struct.pack('<B', rate)
+    return struct.pack('<BBHI', 0, 0, 8 + len(body), present) + body
+
+
+def radiotap_parse(pkt):
+    """(frame, rate_500k, flags) from a received radiotap packet."""
+    if len(pkt) < 8:
+        return None, None, 0
+    rtlen = struct.unpack('<H', pkt[2:4])[0]
+    present = struct.unpack('<I', pkt[4:8])[0]
+    p, q = 8, present
+    while q & 0x80000000:
+        q = struct.unpack('<I', pkt[p:p + 4])[0]
+        p += 4
+    if present & 1:
+        p = ((p + 7) & ~7) + 8
+    flags = rate = None
+    if present & 2:
+        flags = pkt[p]
+        p += 1
+    if present & 4:
+        rate = pkt[p]
+        p += 1
+    return pkt[rtlen:], rate, flags or 0
+
+
+def addr(b):
+    return ':'.join('%02x' % x for x in b)
+
+
+def open_tx(iface):
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    s.bind((iface, 0))
+    return s
+
+
+def open_rx(iface):
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    s.bind((iface, 0))
+    s.setblocking(False)
+    return s
+
+
+def pcap_frames(path):
+    """Yield (t, frame, rate) from a radiotap pcap. FCS is stripped."""
+    f = open(path, 'rb')
+    gh = f.read(24)
+    if len(gh) < 24 or struct.unpack('<I', gh[:4])[0] not in (0xa1b2c3d4, 0xa1b23c4d):
+        sys.exit('not a little-endian radiotap pcap')
+    nano = struct.unpack('<I', gh[:4])[0] == 0xa1b23c4d
+    while True:
+        rh = f.read(16)
+        if len(rh) < 16:
+            return
+        ts, tu, incl, _ = struct.unpack('<IIII', rh)
+        pkt = f.read(incl)
+        if len(pkt) < incl:
+            return
+        fr, rate, flags = radiotap_parse(pkt)
+        if fr is None or flags & 0x40:
+            continue
+        yield ts + tu / (1e9 if nano else 1e6), fr, rate
+
+
+def send(sock, iface, frame, rate=None):
+    sock.send(radiotap(rate, 0) + frame)
+
+
+def wait_until(t):
+    while True:
+        d = t - time.monotonic()
+        if d <= 0:
+            return
+        if d > 0.002:
+            time.sleep(d - 0.001)
+        else:
+            time.sleep(0)
+
+
+# --------------------------------------------------------------------- listen
+def cmd_listen(a):
+    rx = open_rx(a.iface)
+    t_end = time.monotonic() + a.seconds
+    t0 = time.monotonic()
+    seen = {}
+    total = 0
+    print('listening on %s for %.0f s' % (a.iface, a.seconds), flush=True)
+    while time.monotonic() < t_end:
+        try:
+            pkt = rx.recv(4096)
+        except BlockingIOError:
+            time.sleep(0.01)
+            continue
+        f, rate, _ = radiotap_parse(pkt)
+        total += 1
+        if f is None or len(f) < 24:
+            continue
+        who = 'camera' if f[16:22] == b'BK7231' else 'monitor' if f[16:22] == b'MR6612' else None
+        if who is None:
+            continue
+        k = (who, len(f), addr(f[4:10]))
+        if k not in seen:
+            seen[k] = 0
+            print('  %7.3f %-8s len=%-4d addr1=%s addr2=%s' % (
+                time.monotonic() - t0, who, len(f), addr(f[4:10]), addr(f[10:16])), flush=True)
+        seen[k] += 1
+    for k, n in sorted(seen.items()):
+        print('  %-8s len=%-4d addr1=%s  x%d' % (k[0], k[1], k[2], n))
+    print('frames heard: %d' % total)
+
+
+# --------------------------------------------------------------------- replay
+def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, tick=None):
+    """Copy a real poll and update only the fields that change every cycle.
+
+    ack is the cumulative 'next expected unit' pointer the monitor reports in
+    body +44 and +46; tick is the small counter at +41 that rises with time.
+    """
+    f = bytearray(base)
+    if countdown is not None:
+        f[2:4] = struct.pack('<H', 0x013a if countdown == 712 else 0x003c)
+        struct.pack_into('<H', f, 24 + 10, countdown)
+    f[10] = n & 0xff
+    f[24 + 4] = 0xc0 | (slot & 0x0f)
+    struct.pack_into('<I', f, 24 + 0, counter)
+    struct.pack_into('<I', f, 24 + 20, us)
+    struct.pack_into('<I', f, 24 + 32, token)
+    if tick is not None:
+        f[24 + 41] = tick & 0xff
+    if ack is not None:
+        ack &= 0x7ff
+        struct.pack_into('<H', f, 24 + 44, 0x8000 | ((ack + 1) & 0x7ff))
+        struct.pack_into('<H', f, 24 + 46, ack)
+    return bytes(f)
+
+
+def advance_ack(ack, unit):
+    """Move the cumulative ack forward if `unit` is ahead of it (mod 2048)."""
+    d = (unit - ack) % 2048
+    return unit if 0 < d < 1024 else ack
+
+
+def drain_camera(rx, ack):
+    """Read what the camera sent and advance the ack pointer over its video units."""
+    while True:
+        try:
+            pkt = rx.recv(4096)
+        except (BlockingIOError, OSError):
+            return ack
+        f, _, _ = radiotap_parse(pkt)
+        if f is None or len(f) < 24 + 512 or f[16:22] != b'BK7231':
+            continue
+        u = packet_units(f)
+        if u is not None:
+            end = (u[0] + u[1]) % 2048
+            ack = end if ack is None else advance_ack(ack, end)
+    return ack
+
+
+def stream(tx, rx, iface, base, cts, seconds, interval, rate):
+    """Keep polling one camera, the way a linked monitor does."""
+    b = base[24:]
+    slot = b[4] & 0x0f
+    cnt = int.from_bytes(b[0:4], 'little')
+    us = int.from_bytes(b[20:24], 'little')
+    token = int.from_bytes(b[32:36], 'little')
+    n = base[10]
+    cam = base[4:10]
+    ack = None
+    tick = b[41]
+    t_end = time.monotonic() + seconds
+    last = time.monotonic()
+    sent = 0
+    while time.monotonic() < t_end:
+        now = time.monotonic()
+        dt = now - last
+        last = now
+        us = (us + int(dt * 1e6)) & 0xffffffff
+        token = (token - int(dt * 1e6)) & 0xffffffff
+        ack = drain_camera(rx, ack)
+        for countdown in (712, 800):
+            send(tx, iface, patch_poll(base, cnt, countdown, n, us, token, slot,
+                                       ack if ack is not None else 0, tick), rate)
+            sent += 1
+            time.sleep(0.0006)
+        if cts is not None:
+            send(tx, iface, cts, None)
+        cnt += 1
+        n = (n + 0x10) & 0xff
+        tick = (tick + 1) & 0xff
+        wait_until(now + interval)
+    print('streamed %d frames in %.0f s (%.0f/s) to %s, ack ended at %s' % (
+        sent, seconds, sent / seconds, addr(cam), 'none' if ack is None else ack), flush=True)
+
+
+def cmd_replay(a):
+    tx = open_tx(a.iface)
+    if a.pause:
+        print('staying silent for %.0f s so the camera drops any stale link' % a.pause, flush=True)
+        time.sleep(a.pause)
+    frames = []
+    t0 = None
+    for t, f, rate in pcap_frames(a.pcap):
+        if len(f) < 24:
+            continue
+        if t0 is None:
+            t0 = t
+        rel = t - t0
+        if rel > a.to:
+            break
+        if rel < a.from_:
+            continue
+        is_mon = f[16:22] == b'MR6612'
+        is_cts = f[0] == 0xc4 and len(f) >= 10
+        if is_mon or is_cts:
+            frames.append((rel, f, rate))
+    if not frames:
+        sys.exit('no monitor/CTS frames in %.1f-%.1f s' % (a.from_, a.to))
+    print('replaying %d frames over %.2f s' % (len(frames), frames[-1][0] - frames[0][0]), flush=True)
+    base = frames[0][0]
+    t_wall = time.monotonic() + 0.1
+    last_mon = {}
+    last_cts = None
+    for rel, f, rate in frames:
+        wait_until(t_wall + rel - base)
+        send(tx, a.iface, f, rate)
+        if len(f) >= 148 and f[16:22] == b'MR6612':
+            last_mon[f[4:10]] = (f, rate)
+        elif f[0] == 0xc4:
+            last_cts = f
+        if a.verbose:
+            print('  tx %s len=%d rate=%s' % (addr(f[4:10]), len(f), rate), flush=True)
+    print('replay done', flush=True)
+    if a.stream > 0:
+        if a.camera:
+            cam = bytes.fromhex(a.camera.replace(':', ''))
+            base, rate = last_mon[cam]
+        else:
+            base, rate = frames[-1][1], frames[-1][2]
+        rx = open_rx(a.rx or a.iface)
+        stream(tx, rx, a.iface, base, last_cts, a.stream, a.interval, rate)
+
+
+# ----------------------------------------------------------------------- link
+def load_templates(path, cam):
+    """The monitor's discovery sweep, search, heard and linked frames, plus a CTS.
+
+    A real monitor power-on begins with a burst of frames addressed to
+    01:00:00:00:00:00 with no pair ID; cameras treat that as a new session.
+    The three slot states are +28 = 0 (searching), +28 = 1 (camera heard, +5
+    still 0) and +5 = 1 with +28 = 3 (linked).
+    """
+    t = {'discovery': []}
+    cts = None
+    for _, f, rate in pcap_frames(path):
+        if len(f) >= 148 and f[16:22] == b'MR6612':
+            b = f[24:]
+            if f[4:10] == b'\x01\x00\x00\x00\x00\x00':
+                if len(t['discovery']) < 32:
+                    t['discovery'].append((f, rate))
+                continue
+            if f[4:10] != cam:
+                continue
+            if b[28] == 0 and b[5] == 0 and 'search' not in t:
+                t['search'] = (f, rate)
+            elif b[28] == 1 and 'heard' not in t:
+                t['heard'] = (f, rate)
+            elif b[5] == 1 and b[28] == 3 and 'linked' not in t:
+                t['linked'] = (f, rate)
+        elif f[0] == 0xc4 and len(f) >= 10 and cts is None:
+            cts = f
+    return t, cts
+
+
+def packet_units(f):
+    """(first unit, units carried) for a camera video packet.
+
+    Uses the transport header, not the blocks: a packet whose first bytes are
+    the continuation of a block that began in an earlier packet has no block
+    header at body+16, but its unit numbers are still there.
+    """
+    b = f[24:]
+    if len(b) < 16 + 512 or b[8:10] != b'\xc0\xc0':
+        return None
+    unit = struct.unpack('<H', b[0:2])[0]
+    span = (len(b) - 16) // 512
+    return unit, span
+
+
+def pump(rx, ack):
+    """Drain the camera's frames. Returns (frames seen, ack pointer)."""
+    n = 0
+    while True:
+        try:
+            pkt = rx.recv(4096)
+        except (BlockingIOError, OSError):
+            return n, ack
+        f, _, _ = radiotap_parse(pkt)
+        if f is None or len(f) < 24 + 512 or f[16:22] != b'BK7231':
+            continue
+        n += 1
+        u = packet_units(f)
+        if u is not None:
+            end = (u[0] + u[1]) % 2048
+            ack = end if ack is None else advance_ack(ack, end)
+
+
+def send_discovery(tx, iface, tmap, slot, cnt, us, token):
+    """The burst a monitor sends when it powers on: no pair ID, broadcast addr1."""
+    for f, rate in tmap.get('discovery', []):
+        send(tx, iface, patch_poll(f, cnt, None, f[10], us, token, slot), rate)
+        time.sleep(0.0005)
+
+
+def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
+    """Follow the camera through searching -> heard -> linked, like a real monitor.
+
+    A monitor that powers on starts a *new* session: counters from 1 and its µs
+    token near the top of its range, falling. Replaying an old token from a
+    recording makes the camera treat the frames as a stale session, so `fresh`
+    starts these values over instead of inheriting them from the templates.
+    """
+    base = tmap['linked'][0]
+    slot = base[24 + 4] & 0x0f
+    cnt = 1 if fresh else int.from_bytes(base[24:28], 'little')
+    us = 0 if fresh else int.from_bytes(base[24 + 20:24 + 24], 'little')
+    token = 0xfffe0000 if fresh else int.from_bytes(base[24 + 32:24 + 36], 'little')
+    n = 0xa0 if fresh else base[10]
+    tick = 0 if fresh else base[24 + 41]
+    ack = None
+    phase = 'search'
+    phase_at = time.monotonic()
+    quiet_since = time.monotonic()
+    prev = time.monotonic()
+    last_log = 0.0
+    t_end = time.monotonic() + seconds if seconds else None
+    sent = 0
+    print('%s searching' % time.strftime('%H:%M:%S'), flush=True)
+    send_discovery(tx, iface, tmap, slot, cnt, us, token)
+    while t_end is None or time.monotonic() < t_end:
+        now = time.monotonic()
+        dt = now - prev
+        prev = now
+        us = (us + int(dt * 1e6)) & 0xffffffff
+        token = (token - int(dt * 1e6)) & 0xffffffff
+
+        seen, ack = pump(rx, ack)
+        if seen:
+            quiet_since = now
+        if phase == 'linked' and now - quiet_since > 2.0:
+            phase, phase_at = 'search', now
+            print('%s camera went quiet, searching again' % time.strftime('%H:%M:%S'), flush=True)
+            send_discovery(tx, iface, tmap, slot, cnt, us, token)
+
+        if phase == 'search':
+            tmpl, rate = tmap.get('search', tmap['linked'])
+            send(tx, iface, patch_poll(tmpl, cnt, None, n, us, token, slot), rate)
+            sent += 1
+            if seen:
+                phase, phase_at = 'heard', now
+                print('%s camera answered, marking it heard' % time.strftime('%H:%M:%S'), flush=True)
+            period = 0.014
+        elif phase == 'heard':
+            tmpl, rate = tmap.get('heard', tmap['linked'])
+            send(tx, iface, patch_poll(tmpl, cnt, None, n, us, token, slot), rate)
+            sent += 1
+            if now - phase_at > 0.06:
+                phase, phase_at = 'linked', now
+                print('%s linked, polling and acking' % time.strftime('%H:%M:%S'), flush=True)
+            period = 0.014
+        else:
+            tmpl, rate = tmap['linked']
+            for countdown in (712, 800):
+                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack or 0, tick), rate)
+                sent += 1
+                time.sleep(0.0006)
+            if cts is not None:
+                send(tx, iface, cts, None)
+            period = interval
+
+        if now - last_log > 5:
+            last_log = now
+            print('%s %-7s sent=%d ack=%s' % (
+                time.strftime('%H:%M:%S'), phase, sent, 'none' if ack is None else ack), flush=True)
+        cnt += 1
+        n = (n + 0x10) & 0xff
+        tick = (tick + 1) & 0xff
+        wait_until(now + period)
+
+
+def cmd_link(a):
+    cam = bytes.fromhex(a.camera.replace(':', ''))
+    tmap, cts = load_templates(a.pcap, cam)
+    for need in ('search', 'heard', 'linked'):
+        if need not in tmap:
+            sys.exit('no %r frame for that camera in %s' % (need, a.pcap))
+    tx = open_tx(a.iface)
+    rx = open_rx(a.rx or a.iface)
+    print('emulating the monitor for %s (templates from %s)' % (addr(cam), a.pcap), flush=True)
+    link_loop(tx, rx, a.iface, tmap, cts, a.seconds, a.interval)
+
+
+# ----------------------------------------------------------------------- poll
+def build_poll(cam, pair, slot, counter, countdown, linked, token, n=0xa0):
+    """One 148-byte monitor status frame, laid out as measured from the capture.
+
+    addr1 is the ID this camera answers to; addr2 is n, role 0xa0, then the
+    4-byte pair ID shared with the camera. The 712 and 800 copies differ only
+    in the duration field, the countdown and a few counters.
+    """
+    body = bytearray(124)
+    struct.pack_into('<I', body, 0, counter)          # +0  counter
+    body[4] = 0xc0 | (slot & 0x0f)                    # +4  slot
+    body[5] = linked                                  # +5  01 once linked
+    struct.pack_into('<H', body, 6, 0x0ffe)           # +6  unknown, constant 0x0ffe
+    struct.pack_into('<H', body, 8, 0x1000)           # +8  unknown, constant 0x1000
+    struct.pack_into('<H', body, 10, countdown)       # +10 us until the reply window
+    struct.pack_into('<H', body, 16, 0x1555)          # +16 constant
+    struct.pack_into('<I', body, 20, 0xed2aa642)      # +20 varies slowly
+    body[24] = 0x0d
+    body[26] = 0x50
+    body[28] = 3 if linked else 0                     # +28 link state
+    body[30] = 0x8d
+    struct.pack_into('<I', body, 32, token)           # +32 token the camera echoes
+    struct.pack_into('<H', body, 36, 720)
+    struct.pack_into('<H', body, 38, 1280)
+    body[40:47] = bytes.fromhex('ff7d0affba80b9')
+    duration = 0x013a if countdown == 712 else 0x003c
+    return (b'\xb0\x00' + struct.pack('<H', duration) + cam
+            + bytes([n & 0xff, 0xa0]) + pair
+            + b'MR6612' + b'\x00\x00' + bytes(body))
+
+
+def build_cts(cam, duration=354):
+    return struct.pack('<BBH', 0xc4, 0x00, duration) + cam
+
+
+def cmd_poll(a):
+    tx = open_tx(a.iface)
+    cam = bytes.fromhex(a.camera.replace(':', ''))
+    pair = bytes.fromhex(a.pair)
+    token = 0xda390000
+    print('polling %s every %.1f ms (Ctrl-C to stop)' % (addr(cam), a.interval * 1000), flush=True)
+    t0 = time.monotonic()
+    n = 0
+    nid = 0xa0
+    try:
+        while a.seconds == 0 or time.monotonic() - t0 < a.seconds:
+            for countdown in (712, 800):
+                send(tx, a.iface, build_poll(cam, pair, a.slot, n, countdown, a.linked, token, nid), a.rate)
+                n += 1
+                nid = (nid + 0x10) & 0xff
+                token = (token - 700) & 0xffffffff
+                time.sleep(0.0006)
+            # the CTS grants the camera its reply window
+            send(tx, a.iface, build_cts(b'\x24' + cam[1:]), None)
+            if a.verbose and n % 20 == 0:
+                print('  sent %d polls' % n, flush=True)
+            wait_until(time.monotonic() + a.interval)
+    except KeyboardInterrupt:
+        pass
+    print('sent %d polls' % n)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--iface', default='wlan1', help='monitor interface to transmit on')
+    ap.add_argument('--pcap', default=os.path.expanduser('~/startcap/ch14.pcap'))
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p = sub.add_parser('listen', help='print camera/monitor frames heard')
+    p.add_argument('--seconds', type=float, default=10)
+    p.set_defaults(func=cmd_listen)
+
+    p = sub.add_parser('replay', help='resend the monitor frames recorded in a pcap')
+    p.add_argument('--from', dest='from_', type=float, default=0.0)
+    p.add_argument('--to', type=float, default=10.0)
+    p.add_argument('--stream', type=float, default=0.0,
+                   help='after the replay, keep polling this many seconds')
+    p.add_argument('--camera', default=None, help='addr1 of the camera to keep polling')
+    p.add_argument('--interval', type=float, default=0.0075)
+    p.add_argument('--rx', default=None, help='interface to hear the camera on (default: the TX one)')
+    p.add_argument('--pause', type=float, default=0.0, help='seconds of silence before replaying')
+    p.add_argument('-v', '--verbose', action='store_true')
+    p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser('link', help='search for the camera, link it, then keep it alive')
+    p.add_argument('--camera', required=True, help='addr1 the camera answers to, aa:bb:...')
+    p.add_argument('--rx', default=None, help='interface to hear the camera on (default: the TX one)')
+    p.add_argument('--seconds', type=float, default=60)
+    p.add_argument('--interval', type=float, default=0.0075)
+    p.set_defaults(func=cmd_link)
+
+    p = sub.add_parser('poll', help='synthesise polls for one camera slot')
+    p.add_argument('--camera', required=True, help='addr1 the camera answers to, aa:bb:...')
+    p.add_argument('--pair', required=True, help='4-byte pair id, hex without colons')
+    p.add_argument('--slot', type=int, default=0)
+    p.add_argument('--linked', type=int, default=3)
+    p.add_argument('--interval', type=float, default=0.056)
+    p.add_argument('--rate', type=int, default=0x0c, help='radiotap rate, 500 kb/s units (0x0c = 6 Mb/s)')
+    p.add_argument('--seconds', type=float, default=0)
+    p.add_argument('-v', '--verbose', action='store_true')
+    p.set_defaults(func=cmd_poll)
+
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == '__main__':
+    main()

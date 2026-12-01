@@ -75,6 +75,8 @@ Each block starts with a 16-byte header and occupies `ceil((16 + length) / 512)`
 
 The camera firmware builds these blocks in a ring buffer. The function is at offset `0x560d8` of the decompressed app (see [hardware.md](hardware.md)): it writes the magic, length, counter and timestamp, then copies the optional 16-byte frame header followed by the data.
 
+**A packet does not always begin a block.** When a block is larger than the packet, the next packet starts in the middle of it: there is no `rdhM` at body +16, and the next block header only appears at the following 512-byte unit boundary (body +528 or +1040). Retransmissions of single units look the same way. A parser that insists on `rdhM` at body +16 drops those packets silently — in one capture that was two thirds of the video packets. The transport header's unit numbers are valid in every packet, so unit-level bookkeeping (completeness, acknowledgement) should use `unit` and `ceil(body size / 512)` rather than the blocks.
+
 Two other 4-byte markers can appear at a unit boundary in the ring buffer:
 
 - **`64 6e 65 4d` (`'Mend'`):** end-of-ring-buffer wrap marker. When fewer than 3 units (1536 bytes) remain before unit 2048, the camera writes `'Mend'` at offsets 0 and 8 and wraps the next `'Mhdr'` block directly to unit 0. Any remaining units in the same packet after `'Mend'` are stale memory. A receiver must advance directly to unit 0 rather than treating those tail units as lost, or multi-block frames crossing the wrap will be falsely marked broken.

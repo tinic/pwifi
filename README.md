@@ -119,6 +119,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 | `pi/` | The Raspberry Pi receiver/recorder/web app: `install.sh`, `pwifi_rx.py`, `pwifi_web.py`, `web/`, MediaMTX config, systemd units, AIC8800 driver build |
 | `docs/truck-setup.md` | Hardware, install and use of the Pi + tablet setup |
 | `tools/monitor_ch14.sh` | Puts a WiFi adapter into monitor mode on channel 14 |
+| `tools/emulate_monitor.py` | Research tool: sends the monitor's frames so a camera links without the vendor screen (transmits; see the legal note) |
 | `tools/sdr/` | SDR tools used during the investigation (Pluto capture, 802.11a/g decoder) |
 | `docs/protocol.md` | The air protocol and video packet format |
 | `docs/monitor-emulation.md` | Standing in for the monitor to run a camera without the vendor screen (research note) |
