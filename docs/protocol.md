@@ -10,7 +10,7 @@ All multi-byte numbers are little-endian. Offsets in the tables count from the s
 
 - **Standard IEEE 802.11b/g frames.** Any WiFi chip in monitor mode can receive them, if it can tune to the right channel.
 - **Video is on channel 14 (2484 MHz).** Channel 14 is legal only in Japan, so most WiFi gear never listens there. That is probably the main reason nobody had looked at this before.
-- **Control traffic is also on channel 11 (2462 MHz).** We saw the same small status frames there, but no video.
+- **Everything is on channel 14.** A dongle on channel 11 (2462 MHz) also picks up the status frames, but these are the channel-14 CCK transmissions leaking into the neighbouring channel. They have the same timestamps, and only the CCK copy shows up.
 - **No beacons, no association, no encryption.** The two devices just send data frames to each other's address.
 - **Rates.** Video uses OFDM at 18, 24 and 36 Mb/s. Status frames go out twice, once as CCK at 5.5 Mb/s and once as OFDM at 6 Mb/s.
 
@@ -30,7 +30,9 @@ Rates measured over 15 seconds with one camera paired and streaming:
 
 Addresses (we've replaced the actual IDs with placeholders here):
 
-- **addr1:** the monitor's 6-byte ID. It also appears in the camera's flash, in the pairing record.
+- **addr1:** the destination ID.
+  - In camera frames, it is the monitor's 6-byte ID, which also appears in the camera's flash, in the pairing record.
+  - In monitor frames, it is a per-camera ID (see "Link setup and keep-alive").
 - **addr2:** `[n][role] PP PP PP PP`, where:
   - `n` is a small counter in the top nibble;
   - `role` is `50` for video, `30` for filler, `90` for status;
@@ -99,6 +101,41 @@ Because each P-frame depends on the one before it, **one lost frame damages ever
 The monitor acknowledges what it receives in its 148-byte status frames (its acknowledgement counters appear to be the two u16 values at body offset 0x2c). The camera resends missing units in new packets that use the same unit number.
 
 We saw a resent unit whose payload differed from the first copy in 3 bytes, even though both copies had a valid 802.11 FCS. So the first copy can be corrupt before it ever reaches the radio. **When the same unit arrives twice, keep the newest copy.** `pwifi_extract.py` does this.
+
+## Link setup and keep-alive
+
+The monitor runs the link; the camera only answers. Read from captures in which the monitor was power-cycled several times while the camera stayed on.
+
+**The camera never transmits on its own.** It sends only in reply windows that the monitor hands out.
+- When the monitor goes quiet, the camera falls silent at once and stays silent: it does not search or beacon.
+- When the monitor comes back, the camera answers within 0.1–0.3 s in most power-ons (4 s in one).
+- Without the original monitor, a pure listener receives nothing.
+
+**Power-on:**
+1. In two of the three power-ons, for about 50 ms the monitor first sends status frames to the broadcast-style address `01:00:00:00:00:00`, with no pair ID in addr2.
+2. It then polls its **four camera slots** round-robin, one slot every 14 ms (a 56 ms cycle). The VK7Pro supports up to four cameras. Each slot has its own addr1 and pair ID from the pairing data. Slots without a camera are polled anyway.
+3. A camera answers in its slot. Both sides then step a link-state byte from "nothing" to "heard you" to "linked", and video starts.
+
+**Monitor status fields** used for this (body offsets):
+
+| Offset | Meaning |
+|---|---|
+| +0 | u32 counter, per slot |
+| +4 | Slot: `c0`…`c3` (low nibble = slot number) |
+| +5 | `00` while searching, `01` once linked |
+| +10 | u16: microseconds until the camera's reply window (see below) |
+| +28 | Link state for this slot: `00` nothing, `01` camera heard, `03` linked |
+| +32 | u32 down-counter. The camera copies it into its own status frames: the keep-alive echo. |
+
+**Reply-window countdown.**
+- While searching, each poll is sent as 7 copies at each of the two rates. Each copy carries the time left until the reply window: 4984, 4625, … 1065 µs for one rate and 5072, 4360, … 800 µs for the other, in steps of 712 µs.
+- A camera that catches any copy knows when to answer.
+- Once linked, only the last pair (712 / 800 µs) is sent.
+
+**The camera's status frames mirror the handshake.**
+- Body +4 echoes the monitor's down-counter.
+- Bytes +14 and +15 step from `01 00` to `03 01`, then `03 03`.
+- Byte +13 was `02` after a long silence and `09` otherwise; its meaning is unknown.
 
 ## Status frames (summary)
 
