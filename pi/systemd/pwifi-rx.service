@@ -1,0 +1,16 @@
+[Unit]
+Description=pwifi camera receiver (WiFi monitor mode on channel 14)
+After=pwifi-mediamtx.service network.target
+Wants=pwifi-mediamtx.service
+
+[Service]
+# root: raw sockets and 'iw' to keep the dongles in monitor mode on 2484 MHz
+ExecStart=/usr/bin/python3 /opt/pwifi/pwifi_rx.py
+RuntimeDirectory=pwifi
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

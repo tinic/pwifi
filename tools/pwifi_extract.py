@@ -103,8 +103,9 @@ class Reassembler:
     """Orders blocks by unit number, lets retransmissions replace earlier copies,
     and writes complete frames (starting at the first VPS) to `out`."""
 
-    def __init__(self, out, stats):
+    def __init__(self, out, stats, hold=HOLD):
         self.out = out
+        self.hold = hold
         self.stats = stats
         self.pending = {}          # unit -> [t, span, payload]
         self.cursor = None
@@ -129,14 +130,14 @@ class Reassembler:
         while self.pending:
             if self.cursor in self.pending:
                 t, span, pl = self.pending[self.cursor]
-                if not final and now - t < HOLD:
+                if not final and now - t < self.hold:
                     return                           # still inside the retransmission window
                 del self.pending[self.cursor]
                 self.consume(pl)
                 self.cursor = (self.cursor + span) % UNITS
             else:
                 oldest = min(v[0] for v in self.pending.values())
-                if not final and now - oldest < HOLD:
+                if not final and now - oldest < self.hold:
                     return
                 nxt = min(self.pending, key=lambda u: (u - self.cursor) % UNITS)
                 self.n['skipped_units'] += (nxt - self.cursor) % UNITS

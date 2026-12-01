@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<title>Cameras</title>
+</head>
+<body>
+<header id="bar">
+  <nav id="cams" aria-label="Cameras"></nav>
+  <div class="spacer"></div>
+  <div class="seg" role="group" aria-label="Layout">
+    <button data-layout="single" title="One camera">1</button>
+    <button data-layout="pip" title="Picture in picture">PiP</button>
+    <button data-layout="grid" title="All cameras">Grid</button>
+  </div>
+  <button id="btn-rec" class="icon" title="Recordings">Rec</button>
+  <button id="btn-settings" class="icon" title="Settings">Set</button>
+  <button id="btn-full" class="icon" title="Full screen">Full</button>
+</header>
+
+<main id="stage" data-layout="single"></main>
+
+<div id="empty" hidden>
+  <h1>No cameras yet</h1>
+  <p>Waiting for a camera on channel 14. Check that the camera has power and the WiFi adapters are plugged in.</p>
+  <p id="empty-detail"></p>
+</div>
+
+<dialog id="rec-dialog">
+  <form method="dialog" class="dlg-head">
+    <h2>Recordings</h2>
+    <select id="rec-cam" aria-label="Camera"></select>
+    <button class="icon" value="close" title="Close">Close</button>
+  </form>
+  <div id="rec-body">
+    <video id="rec-video" controls playsinline hidden></video>
+    <ol id="rec-list"></ol>
+  </div>
+</dialog>
+
+<dialog id="set-dialog">
+  <form method="dialog" class="dlg-head">
+    <h2>Settings</h2>
+    <button class="icon" value="close" title="Close">Close</button>
+  </form>
+  <div id="set-body"></div>
+  <p class="hint">Tip: on the tablet use the browser menu, "Add to Home screen", to run this full screen like an app.</p>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

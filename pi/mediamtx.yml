@@ -1,0 +1,60 @@
+# MediaMTX configuration for the pwifi truck setup.
+# pwifi_rx publishes each camera to rtsp://127.0.0.1:8554/camN (H.265, no re-encode);
+# viewers use WebRTC (lowest latency), HLS or RTSP. Every camera is recorded.
+logLevel: info
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp]
+
+rtmp: no
+srt: no
+moq: no
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigins: ['*']
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: ''
+webrtcIPsFromInterfaces: yes
+
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigins: ['*']
+hlsVariant: lowLatency
+hlsSegmentCount: 7
+hlsSegmentDuration: 1s
+hlsPartDuration: 200ms
+
+api: yes
+apiAddress: 127.0.0.1:9997
+
+playback: yes
+playbackAddress: :9996
+playbackAllowOrigins: ['*']
+
+pathDefaults:
+  record: yes
+  recordPath: /var/lib/pwifi/recordings/%path/%Y-%m-%d_%H-%M-%S-%f%z
+  recordFormat: fmp4
+  recordPartDuration: 1s
+  recordSegmentDuration: 10m
+  # keep this many hours of footage; size it to your storage (see docs/truck-setup.md)
+  recordDeleteAfter: 24h
+
+paths:
+  # H.264 copies (camN_h264) for browsers that cannot decode H.265. Started only while
+  # someone is watching, not recorded. Software x264: the Pi 3B+ manages ~1.4x real time
+  # for one camera (its hardware H.264 encoder hangs on kernel 6.18); a Pi 4/5 does more.
+  "~^cam([0-9]+)_h264$":
+    record: no
+    runOnDemand: >-
+      ffmpeg -hide_banner -loglevel error -probesize 65536 -analyzeduration 0 -rtsp_transport tcp
+      -i rtsp://127.0.0.1:8554/cam$G1 -an -vf format=yuv420p
+      -c:v libx264 -preset ultrafast -tune zerolatency -b:v 2500k -maxrate 3000k -bufsize 1500k -g 30
+      -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/$MTX_PATH
+    runOnDemandRestart: yes
+    runOnDemandStartTimeout: 40s
+    runOnDemandCloseAfter: 10s
+  # cam1, cam2, ... are created when pwifi_rx publishes them
+  "~^cam[0-9]+$":

@@ -5,8 +5,13 @@ This project receives the video from a **VEKOOTO VK7Pro wireless backup camera**
 The goals:
 
 1. Decode the camera's video on a Linux machine. **Working.**
-2. Run a small streaming server that hands the video to other programs (VLC, Home Assistant, NVR software). **Planned.**
-3. Run a local web page that shows the live camera view in a browser. **Planned.**
+2. Run a small streaming server that hands the video to other programs (VLC, Home Assistant, NVR software). **Working** (RTSP, WebRTC and HLS through MediaMTX).
+3. Run a local web page that shows the live camera view in a browser. **Working:**
+   - live view, picture-in-picture, a grid of cameras;
+   - recordings;
+   - an H.264 copy for browsers without H.265.
+
+**Want a tablet in your truck instead of the original screen?** See [docs/truck-setup.md](docs/truck-setup.md). A Raspberry Pi listens to the cameras, records, and runs its own WiFi for a tablet, phone and laptop. It installs with one command.
 
 ## Is this my hardware?
 
@@ -73,6 +78,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 
 ## Known limitations
 
+- **The original monitor must stay on** (it can be hidden). It runs the radio link: it acknowledges what it received and the camera resends what was lost. This project only listens. See [docs/truck-setup.md](docs/truck-setup.md).
 - **Missed packets turn the picture grey.**
   - The camera sends a full picture only about every 15 seconds; every other frame is a small update to the previous one.
   - If the sniffer misses a frame that the real monitor got, the updates that follow have nothing to build on, so the picture goes grey with moving outlines until the next full picture.
@@ -86,17 +92,21 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 - [x] Identify the radio link (802.11g, channel 14)
 - [x] Work out the video packet format
 - [x] Extract a playable H.265 stream, from a file or live
-- [ ] Merge captures from two adapters to fill in missed packets
-- [ ] Support several cameras (split by camera address)
-- [ ] Streaming server (RTSP) that serves the H.265 directly, plus an H.264 version for clients that need it
-- [ ] Local web page with the live view
-- [ ] Packaging for a Raspberry Pi (systemd service, one-line setup)
+- [x] Merge two or more adapters live to fill in missed packets (`pi/pwifi_rx.py`)
+- [x] Split several cameras by pair ID (cam1, cam2, ...). Not yet tested with more than one camera.
+- [x] Streaming server: H.265 as-is, plus an on-demand H.264 copy (MediaMTX)
+- [x] Web app for tablet/phone/laptop: live view, PiP, grid, recordings, guide lines
+- [x] Raspberry Pi packaging: systemd services, access point, one-command install (`pi/install.sh`)
+- [ ] Test the web app on more phones and tablets (H.265 support differs between browsers)
+- [ ] Find out what the camera does when its original monitor is off
 
 ## Repository layout
 
 | Path | What |
 |---|---|
 | `tools/pwifi_extract.py` | pcap (file or live pipe) → H.265 stream. Standard-library Python only, no dependencies. |
+| `pi/` | The Raspberry Pi receiver/recorder/web app: `install.sh`, `pwifi_rx.py`, `pwifi_web.py`, `web/`, MediaMTX config, systemd units, AIC8800 driver build |
+| `docs/truck-setup.md` | Hardware, install and use of the Pi + tablet setup |
 | `tools/monitor_ch14.sh` | Puts a WiFi adapter into monitor mode on channel 14 |
 | `tools/sdr/` | SDR tools used during the investigation (Pluto capture, 802.11a/g decoder) |
 | `docs/protocol.md` | The air protocol and video packet format |

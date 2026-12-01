@@ -1,0 +1,3 @@
+# AIC8800 USB WiFi dongles (e.g. Tenda) start as a "driver CD" (a69c:5725).
+# Eject it so the dongle switches to WiFi mode.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="a69c", ATTR{idProduct}=="5725", RUN+="/usr/sbin/usb_modeswitch -v a69c -p 5725 -K"

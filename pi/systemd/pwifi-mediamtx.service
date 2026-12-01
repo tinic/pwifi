@@ -1,0 +1,12 @@
+[Unit]
+Description=pwifi video server (MediaMTX: RTSP, WebRTC, HLS, recording)
+After=network.target
+
+[Service]
+User=pwifi
+ExecStart=/opt/pwifi/mediamtx /opt/pwifi/mediamtx.yml
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

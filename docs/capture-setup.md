@@ -13,6 +13,7 @@ How to get a Linux machine to receive the camera's video frames.
 | Adapter | Chip (USB ID) | Driver | Channel 14 monitor | Notes |
 |---|---|---|---|---|
 | Generic "150Mbps" USB dongle | MediaTek/Ralink **MT7601U** (`148f:7601`) | in-kernel `mt7601u` | **Works** | Receives about 98.6% of the camera's frames with the dongle a few metres away. This is what we use. |
+| Tenda USB WiFi 6 dongle | AICSemi **AIC8800D80** (`a69c:5725` storage mode → `a69c:8d80` → `2604:0020`) | out-of-tree aic8800 (build with `pi/aic8800/build.sh`) | **Works** | Needs the two driver fixes in `build.sh`. With a good power supply it receives about as well as the MT7601U (3% vs 2.6% packets missed); with the two merged, lost video data drops about 5×. |
 | Edimax EW-7811Un | Realtek RTL8188CUS | in-kernel `rtl8192cu` | Not tested yet | Monitor mode works on channel 11 |
 | Raspberry Pi built-in | Broadcom BCM43455 | brcmfmac + nexmon | Not tested yet | Needs nexmon firmware for monitor mode |
 
