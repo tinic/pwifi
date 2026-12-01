@@ -70,6 +70,7 @@ If you try another adapter, please report whether it works.
 - **"Device or resource busy" when changing the channel.** Another interface on the same adapter is up, or NetworkManager/wpa_supplicant is using it. Take the other interface down or stop those services.
 - **Only small frames, no 552/1576-byte ones.** The camera isn't streaming. It probably only sends video while its monitor is on and paired with it.
 - **Picture goes grey with moving outlines.** The sniffer missed a frame, and the decoder keeps going on a grey reference until the next key frame (up to 15 s). Put the adapter closer to the camera, or use a better antenna. Combining two adapters is on the roadmap.
+- **Two cameras and the picture is a mess of two scenes.** A capture with both cameras on the air carries two independent unit counters. `pwifi_extract.py --list` shows the pair IDs and `--camera <id>` pulls out one of them; without it, file outputs are split per camera automatically.
 - **Nothing on channel 14, but small frames on channel 11.** Your system may run video on another channel. Scan the band and tell us what you find:
 
   ```sh

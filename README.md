@@ -70,6 +70,26 @@ sudo tcpdump -i wlan1 -U -w - | python3 tools/pwifi_extract.py - | ffplay -flags
 
 The picture starts at the next key frame, so **wait up to 15 seconds** for the first image. [docs/capture-setup.md](docs/capture-setup.md) has more detail and troubleshooting.
 
+### More than one camera
+
+Each camera streams on its own 512-byte unit counter, so a capture with two cameras on the air cannot be poured into one file. The extractor keeps them apart by the pair ID in addr2:
+
+```sh
+# what is on the air?
+python3 tools/pwifi_extract.py capture.pcap --list
+# pair id    packets  frames  written    idr broken retrans     lost
+# 1a2b3c4d        64      12       10      2      1       3        0
+# 5e6f7a8b        61      11        9      1      0       2        0
+
+# one camera only, to a name you choose
+python3 tools/pwifi_extract.py capture.pcap --camera 1a2b3c4d -o cam1.h265
+
+# or all of them: the first camera gets the name you gave, the rest get a -<pair id> suffix
+python3 tools/pwifi_extract.py capture.pcap -o video.h265    # video.h265, video-5e6f7a8b.h265
+```
+
+`--camera` takes the hex pair ID (`--list` prints it) and a prefix is enough. On stdout only one stream fits, so a second camera is reported and skipped: pass `--camera` or write to files.
+
 Need H.264 instead (for example for a browser that can't play H.265)? Re-encode with:
 
 ```sh
@@ -88,7 +108,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
   - If the sniffer misses a frame that the real monitor got, the updates that follow have nothing to build on, so the picture goes grey with moving outlines until the next full picture.
   - Key frames are hit hardest: in a 3-minute test with two dongles merged, 4 of 13 key frames came out incomplete, against 2 of about 5,400 other frames.
   - A better antenna, a shorter distance, or two adapters merged together helps; see "What a listener loses" in [docs/protocol.md](docs/protocol.md).
-- **Only tested with one camera paired.** The monitor has four camera slots and the Pi receiver separates cameras by pair ID, but only one camera has been tried.
+- **Several cameras.** The monitor has four camera slots and both the Pi receiver and the extractor separate cameras by pair ID (`--list`, `--camera`, one file per camera), but only one camera has been tried.
 - **Receive only.** This never transmits, so it can't change channels, request a key frame, or control the camera.
 
 ## Roadmap
@@ -97,7 +117,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 - [x] Work out the video packet format
 - [x] Extract a playable H.265 stream, from a file or live
 - [x] Merge two or more adapters live to fill in missed packets (`pi/pwifi_rx.py`)
-- [x] Split several cameras by pair ID (cam1, cam2, ...). Not yet tested with more than one camera.
+- [x] Split several cameras by pair ID (cam1, cam2, ...) in the receiver and in the extractor (`--list`, `--camera`, one file per camera). Not yet tested with more than one camera.
 - [x] Streaming server: H.265 as-is, plus an on-demand H.264 copy (MediaMTX)
 - [x] Web app for tablet/phone/laptop: live view, PiP, grid, recordings, guide lines
 - [x] Raspberry Pi packaging: systemd services, access point, one-command install (`pi/install.sh`)
@@ -113,7 +133,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 
 | Path | What |
 |---|---|
-| `tools/pwifi_extract.py` | pcap (file or live pipe) → H.265 stream. Standard-library Python only, no dependencies. |
+| `tools/pwifi_extract.py` | pcap (file or live pipe) → H.265 stream, one stream per camera (stdlib only, no dependencies). |
 | `pi/` | The Raspberry Pi receiver/recorder/web app: `install.sh`, `pwifi_rx.py`, `pwifi_web.py`, `web/`, MediaMTX config, systemd units, AIC8800 driver build |
 | `docs/truck-setup.md` | Hardware, install and use of the Pi + tablet setup |
 | `tools/monitor_ch14.sh` | Puts a WiFi adapter into monitor mode on channel 14 |
