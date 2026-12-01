@@ -20,7 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pwifi_extract import Reassembler, radiotap_strip, video_blocks  # noqa: E402
+from pwifi_extract import Reassembler, camera_key, nal_type, radiotap_strip, video_blocks  # noqa: E402
 
 ETH_P_ALL = 0x0003
 
@@ -45,7 +45,7 @@ class Camera:
         if self.proc is not None and self.proc.poll() is not None:
             self.log('%s: ffmpeg exited (%s)' % (self.name, self.proc.returncode))
             self.kill()
-        nal = (data[4] >> 1) & 0x3f if len(data) > 4 else -1
+        nal = nal_type(data)
         if self.proc is None:
             if nal != 32:
                 return                               # a new publisher must start at a VPS (before an IDR)
@@ -289,7 +289,7 @@ def main():
                 f = radiotap_strip(pkt)
                 if f is None or len(f) < 24 or f[16:22] != b'BK7231':
                     continue
-                cam = camera_for(f[12:16].hex())      # addr2 bytes 2..5 = pair id
+                cam = camera_for(camera_key(f))     # addr2 bytes 2..5 = pair id
                 cam.last_seen = now
                 for unit, span, pl in video_blocks(f):
                     cam.packets += 1
