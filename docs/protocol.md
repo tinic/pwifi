@@ -75,6 +75,11 @@ Each block starts with a 16-byte header and occupies `ceil((16 + length) / 512)`
 
 The camera firmware builds these blocks in a ring buffer. The function is at offset `0x560d8` of the decompressed app (see [hardware.md](hardware.md)): it writes the magic, length, counter and timestamp, then copies the optional 16-byte frame header followed by the data.
 
+Two other 4-byte markers can appear at a unit boundary in the ring buffer:
+
+- **`64 6e 65 4d` (`'Mend'`):** end-of-ring-buffer wrap marker. When fewer than 3 units (1536 bytes) remain before unit 2048, the camera writes `'Mend'` at offsets 0 and 8 and wraps the next `'Mhdr'` block directly to unit 0. Any remaining units in the same packet after `'Mend'` are stale memory. A receiver must advance directly to unit 0 rather than treating those tail units as lost, or multi-block frames crossing the wrap will be falsely marked broken.
+- **`70 6d 6a 4d` (`'Mjmp'`):** 512-byte alignment padding marker (skips to the next unit boundary).
+
 ### Frame header (first 16 bytes of the first block of each video frame)
 
 | Offset | Size | Meaning |

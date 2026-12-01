@@ -20,7 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pwifi_extract import Reassembler, radiotap_strip, video_blocks  # noqa: E402
+from pwifi_extract import Reassembler, radiotap_info, video_blocks  # noqa: E402
 
 ETH_P_ALL = 0x0003
 
@@ -238,6 +238,9 @@ def main():
     run(['iw', 'reg', 'set', 'JP'])                  # channel 14 exists only in the JP domain
     ifaces = {}                                      # name -> Iface
     iface_pkts = {}
+    iface_vid = {}
+    iface_rssi_buf = {}
+    iface_rssi = {}
     last_scan = 0
 
     def scan():
@@ -246,6 +249,8 @@ def main():
             if n not in ifaces:
                 ifaces[n] = Iface(n, log)
                 iface_pkts.setdefault(n, 0)
+                iface_vid.setdefault(n, 0)
+                iface_rssi_buf.setdefault(n, [])
 
     cams = {}
 
@@ -286,19 +291,33 @@ def main():
                     break
                 itf.last_pkt = now
                 iface_pkts[name] += 1
-                f = radiotap_strip(pkt)
+                f, dbm, _ = radiotap_info(pkt)
                 if f is None or len(f) < 24 or f[16:22] != b'BK7231':
                     continue
                 cam = camera_for(f[12:16].hex())      # addr2 bytes 2..5 = pair id
                 cam.last_seen = now
+                got_vid = False
                 for unit, span, pl in video_blocks(f):
+                    got_vid = True
                     cam.packets += 1
                     cam.reasm.add(now, unit, span, pl)
+                if got_vid:
+                    iface_vid[name] = iface_vid.get(name, 0) + 1
+                    if dbm is not None:
+                        buf = iface_rssi_buf.setdefault(name, [])
+                        buf.append(dbm)
+                        if len(buf) > 31:
+                            del buf[:-31]
         for cam in cams.values():
             cam.reasm.flush(now)                     # release units whose wait is over
         if now - last_status > 1:
             last_status = now
-            st = dict(time=now, interfaces=iface_pkts,
+            for k, buf in iface_rssi_buf.items():
+                if buf:
+                    s = sorted(buf)
+                    iface_rssi[k] = s[len(s) // 2]
+            st = dict(time=now, interfaces=iface_pkts, interface_video=iface_vid,
+                      interface_rssi=iface_rssi,
                       cameras=[c.status(now) for c in sorted(cams.values(), key=lambda c: c.name)])
             tmp = a.status + '.tmp'
             with open(tmp, 'w') as f:

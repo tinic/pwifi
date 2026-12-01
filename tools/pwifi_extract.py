@@ -59,31 +59,61 @@ def pcap_records(f):
             yield ts + tu / (1e9 if nano else 1e6), frame
 
 
-def radiotap_strip(pkt):
+def radiotap_info(pkt):
+    """Parse radiotap header and return (802.11 frame without FCS, dBm RSSI or None, rate_500k or None)."""
     if len(pkt) < 8:
-        return None
+        return None, None, None
     rtlen = struct.unpack('<H', pkt[2:4])[0]
+    if rtlen > len(pkt):
+        return None, None, None
     present = struct.unpack('<I', pkt[4:8])[0]
     p, q = 8, present
     while q & 0x80000000:                       # extended presence bitmaps
+        if p + 4 > rtlen:
+            return None, None, None
         q = struct.unpack('<I', pkt[p:p + 4])[0]
         p += 4
-    if present & 1:                             # TSFT, 8-byte aligned
+    flags = 0
+    rate = None
+    dbm = None
+    if present & (1 << 0):                      # TSFT, 8-byte aligned
         p = ((p + 7) & ~7) + 8
-    flags = pkt[p] if present & 2 else 0
+    if present & (1 << 1):                      # Flags
+        flags = pkt[p] if p < rtlen else 0
+        p += 1
+    if present & (1 << 2):                      # Rate (units of 500 kbps)
+        rate = pkt[p] if p < rtlen else None
+        p += 1
+    if present & (1 << 3):                      # Channel (2-byte aligned, 4 bytes)
+        p = ((p + 1) & ~1) + 4
+    if present & (1 << 4):                      # FHSS (2-byte aligned, 2 bytes)
+        p = ((p + 1) & ~1) + 2
+    if present & (1 << 5):                      # Antenna signal (signed dBm)
+        if p < rtlen:
+            dbm = struct.unpack('<b', pkt[p:p + 1])[0]
+        p += 1
     f = pkt[rtlen:]
     if flags & 0x40:                            # driver says bad FCS
-        return None
+        return None, dbm, rate
     if flags & 0x10:                            # FCS included: check it ourselves
         if len(f) < 28 or zlib.crc32(f[:-4]) != struct.unpack('<I', f[-4:])[0]:
-            return None
+            return None, dbm, rate
         f = f[:-4]
-    return f
+    return f, dbm, rate
+
+
+def radiotap_strip(pkt):
+    return radiotap_info(pkt)[0]
 
 
 # --------------------------------------------------------------------------- pWiFi video layer
 def video_blocks(frame):
-    """Yield (unit, span, payload) for every rdhM block in a camera video frame."""
+    """Yield (unit, span, payload) for every block in a camera video frame.
+
+    Normal 'Mhdr' (rdhM) blocks carry payload bytes. Ring-buffer end markers
+    'Mend' (dneM) jump directly to unit 0 (payload=None), and 'Mjmp' (pmjM)
+    alignment padding skips 1 unit (payload=None).
+    """
     if len(frame) < 24 + 512 or frame[0] != 0x08 or frame[16:22] != b'BK7231':
         return
     b = frame[24:]
@@ -91,12 +121,25 @@ def video_blocks(frame):
         return
     unit = struct.unpack('<H', b[0:2])[0]
     off = 16
-    while off + 16 <= len(b) and b[off:off + 4] == b'rdhM':
-        n = struct.unpack('<H', b[off + 4:off + 6])[0]
-        span = -(-(16 + n) // 512)              # a block occupies whole 512-byte units
-        yield unit, span, b[off + 16:off + 16 + n]
-        off += 512 * span
-        unit = (unit + span) % UNITS
+    while off + 16 <= len(b):
+        tag = b[off:off + 4]
+        if tag == b'rdhM':
+            n = struct.unpack('<H', b[off + 4:off + 6])[0]
+            span = -(-(16 + n) // 512)          # a block occupies whole 512-byte units
+            if span < 1 or off + 16 + n > len(b):
+                break
+            yield unit, span, b[off + 16:off + 16 + n]
+            off += 512 * span
+            unit = (unit + span) % UNITS
+        elif tag == b'dneM':                    # 'Mend': end of 2048-unit ring buffer -> wrap to 0
+            yield unit, UNITS - unit, None
+            break                               # any remaining units in this packet are stale RAM
+        elif tag == b'pmjM':                    # 'Mjmp': 512-byte alignment skip
+            yield unit, 1, None
+            off += 512
+            unit = (unit + 1) % UNITS
+        else:
+            break
 
 
 class Reassembler:
@@ -120,8 +163,11 @@ class Reassembler:
         if (unit - self.cursor) % UNITS > UNITS // 2:
             return                                  # late copy of a unit already consumed
         if unit in self.pending:
-            self.pending[unit][2] = payload          # retransmission: newest copy wins
-            self.n['retrans'] += 1
+            prev = self.pending[unit]
+            if prev[2] != payload or t - prev[0] > 0.004:
+                self.n['retrans'] += 1              # real retransmission (not an immediate dual-dongle duplicate)
+            prev[1] = span
+            prev[2] = payload                       # newest copy wins
         else:
             self.pending[unit] = [t, span, payload]
         self.flush(t)
@@ -135,6 +181,10 @@ class Reassembler:
                 del self.pending[self.cursor]
                 self.consume(pl)
                 self.cursor = (self.cursor + span) % UNITS
+                # purge any queued units jumped over by a multi-unit span (e.g. Mend wrap)
+                stale = [u for u in self.pending if (u - self.cursor) % UNITS > UNITS // 2]
+                for u in stale:
+                    del self.pending[u]
             else:
                 oldest = min(v[0] for v in self.pending.values())
                 if not final and now - oldest < self.hold:
@@ -142,16 +192,22 @@ class Reassembler:
                 nxt = min(self.pending, key=lambda u: (u - self.cursor) % UNITS)
                 self.n['skipped_units'] += (nxt - self.cursor) % UNITS
                 self.cursor = nxt
-                if self.frame and len(self.frame['data']) < self.frame['size']:
+                if self.frame is not None:
                     self.frame['broken'] = True      # the gap fell inside this frame
 
     def consume(self, pl):
+        if pl is None:                               # ring-buffer wrap ('Mend') or alignment ('Mjmp')
+            return
         if pl[:3] == MAGIC and len(pl) >= 16:
             self.finish()
             size = pl[5] | pl[6] << 8 | pl[7] << 16
             self.frame = dict(kind=pl[3], size=size, data=bytearray(pl[16:]), broken=False)
+            if len(self.frame['data']) >= self.frame['size']:
+                self.finish()
         elif self.frame is not None:
             self.frame['data'] += pl
+            if len(self.frame['data']) >= self.frame['size']:
+                self.finish()
 
     def finish(self):
         f = self.frame
