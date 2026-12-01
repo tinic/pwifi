@@ -23,7 +23,9 @@ This guide turns a Raspberry Pi into the "monitor" for VK7Pro / pWiFi cameras:
 
 **Keep the original monitor powered** (it can be hidden away, it does not need to be visible).
 
-In this system the monitor is not just a screen. It runs the link: about 130 times a second it tells the camera what it received, and the camera re-sends anything it missed. The Pi only listens. We have not yet tested what the camera does when its monitor is off. It may stop sending video.
+In this system the monitor is not just a screen. It runs the link: about 130 times a second it tells the camera what it received, and the camera re-sends anything it missed. The Pi only listens.
+
+**Tested: when the monitor is unplugged, the camera stops transmitting within seconds.** The Pi then hears nothing at all on channel 14. When the monitor gets power again, the camera reconnects on its own and the Pi picks the video back up without any action.
 
 Replacing the monitor entirely would mean the Pi *transmitting* on channel 14 (2484 MHz). That frequency is outside the 2.4 GHz band licence-exempt radios may use in the US, Canada and Europe (2400–2483.5 MHz). This project does not do it.
 

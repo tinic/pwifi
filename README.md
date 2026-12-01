@@ -78,7 +78,10 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 
 ## Known limitations
 
-- **The original monitor must stay on** (it can be hidden). It runs the radio link: it acknowledges what it received and the camera resends what was lost. This project only listens. See [docs/truck-setup.md](docs/truck-setup.md).
+- **The original monitor must stay on** (it can be hidden).
+  - It runs the radio link: it acknowledges what it received, and the camera resends what was lost.
+  - Tested: unplug the monitor and the camera goes silent within seconds. It resumes when the monitor comes back.
+  - This project only listens. See [docs/truck-setup.md](docs/truck-setup.md).
 - **Missed packets turn the picture grey.**
   - The camera sends a full picture only about every 15 seconds; every other frame is a small update to the previous one.
   - If the sniffer misses a frame that the real monitor got, the updates that follow have nothing to build on, so the picture goes grey with moving outlines until the next full picture.
@@ -98,7 +101,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 - [x] Web app for tablet/phone/laptop: live view, PiP, grid, recordings, guide lines
 - [x] Raspberry Pi packaging: systemd services, access point, one-command install (`pi/install.sh`)
 - [ ] Test the web app on more phones and tablets (H.265 support differs between browsers)
-- [ ] Find out what the camera does when its original monitor is off
+- [x] Find out what the camera does when its original monitor is off: it stops sending
 
 ## Repository layout
 
