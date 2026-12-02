@@ -453,6 +453,19 @@ healthy. Nothing about the camera or the acknowledgement needs to change for tha
 better reception path (a second dongle merged, a better antenna, a shorter distance), or the
 partial-key-frame work already on the roadmap.
 
+**It is not the Pi being too slow.** Measured during a sustained run on the 3B+: load average 0.15,
+current throttle flags zero, and over one 30 s run the interface took 10,797 packets and dropped
+**23 (0.2%)**. The emulator's own CPU time is negligible. So the loss that matters is on the radio,
+not in the host.
+
+The most likely mechanism is that a **single radio is deaf while it transmits**. The poll cycle
+occupies roughly 5% of the time (two 148-byte copies plus a CTS every 7.5 ms), which lines up with
+the 7% of units lost — and that is fatal specifically because key frames are ~395 units long. With
+transmit on a *different* dongle from receive, the receiver never goes deaf, which is presumably why
+the two-dongle captures in this project always showed far more complete key frames (9 of 13 versus
+4 of 13). So one dongle is enough to *run* the link, but two — one transmitting, one listening — is
+what turns it into a picture.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
