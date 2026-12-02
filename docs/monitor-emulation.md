@@ -496,6 +496,34 @@ the two-dongle captures in this project always showed far more complete key fram
 4 of 13). So one dongle is enough to *run* the link, but two — one transmitting, one listening — is
 what turns it into a picture.
 
+## One dongle: which one
+
+Not every dongle can do this job. Of the three tested on the Pi:
+
+| dongle | channel 14 | injects | note |
+|---|---|---|---|
+| MT7601U | yes | yes | the only one that can transmit, so it is the single-dongle choice |
+| AIC8800 | yes | no | usable as a listener only |
+| RTL8192CU | **no** | — | the kernel refuses channel 14 on it ("channel is disabled") |
+
+As a receiver the MT7601U was also the better of the two that can hear the band: RSSI −39 to −41
+against −42 to −44 for the AIC8800, and over four 60–75 s runs it completed a key frame twice while
+the AIC8800 completed none.
+
+That still leaves single-dongle video marginal, because one key frame is ~395 units and roughly 0.6%
+of units are lost:
+
+| receiver | units lost | key frame | frames |
+|---|---|---|---|
+| MT7601U, SACK filled | 281 / 407 | 1 / 0 | 99 / 0 |
+| MT7601U, SACK zero (`--no-sack`) | 235 / 310 | 1 / 0 | 100 / 0 |
+| AIC8800 | 334 / 473 | 0 / 0 | 0 / 0 |
+
+`--no-sack` leaves the selective-ack bitmap zero, which is what the vendor monitor does 98.6% of the
+time: instead of telling the camera to skip what has been received, it keeps re-sending the window,
+so every unit gets repeated chances. It measures slightly better than filling the bitmap, though the
+run-to-run spread is wider than that difference.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces

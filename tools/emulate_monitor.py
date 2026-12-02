@@ -35,6 +35,11 @@ SEARCH_COUNTDOWNS = (4984, 5072, 4625, 4360, 3913, 3648, 3201, 2936,
 # link-up and then stops.
 REQUEST_IDR = False
 
+# Filling the selective-ack bitmap makes the camera skip what we have, which is
+# efficient but removes redundancy: the vendor monitor leaves it zero almost
+# always, so the camera re-sends the window and every unit gets repeated chances.
+SACK_ON = True
+
 # The two rates a search burst alternates between, in radiotap 500 kb/s units.
 RATE_CCK = 11      # 5.5 Mb/s
 RATE_OFDM = 12     # 6 Mb/s
@@ -101,8 +106,12 @@ def open_rx_all(primary, extra):
     firmware's in-order cursor stops at the first unit it lacks, so merging them
     into one bitmap is what keeps a hole from pinning the stream.
     """
+    # If the caller names interfaces to listen on, use exactly those, so the
+    # emulator's view matches a receiver listening on the same set. Otherwise
+    # fall back to the transmitting interface (one radio doing both jobs).
+    names = list(extra or []) or [primary]
     socks = []
-    for name in [primary] + list(extra or []):
+    for name in names:
         if name and name not in [s[0] for s in socks]:
             try:
                 socks.append((name, open_rx(name)))
@@ -187,7 +196,7 @@ def sack_bytes(rx_state, cursor):
     head and skips the ones whose bit is set here, so a hole the receiver cannot
     fill gets skipped instead of stalling the whole window. `cursor` is the unit
     word the monitor puts in +44 (the first hole), and bit 0 is unit
-    floor(cursor/8)*8 — getting that base wrong makes the camera skip units the
+    floor(cursor/8)*8 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â getting that base wrong makes the camera skip units the
     receiver never had, which shows up as permanent loss.
     """
     base = cursor & ~7
@@ -223,7 +232,7 @@ def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None
         ack &= 0x7ff
         struct.pack_into('<H', f, 24 + 44, 0x8000 | ((ack + 1) & 0x7ff))
         struct.pack_into('<H', f, 24 + 46, ack)
-        if rx_state is not None:
+        if rx_state is not None and SACK_ON:
             f[24 + 48:24 + 84] = sack_bytes(rx_state, (ack + 1) & 0x7ff)
     return bytes(f)
 
@@ -342,7 +351,7 @@ def first_camera_frame_time(path):
 
 def cmd_replay(a):
     tx = open_tx(a.iface)
-    rx = open_rx_all(a.iface, [a.rx]) if (a.sync or a.stream) else None
+    rx = open_rx_all(a.iface, a.rx) if (a.sync or a.stream) else None
     if a.pause:
         print('staying silent for %.0f s so the camera drops any stale link' % a.pause, flush=True)
         time.sleep(a.pause)
@@ -685,7 +694,7 @@ def cmd_link(a):
     if cts is None:
         cts = struct.pack('<BBH', 0xc4, 0x00, 354) + b'\x24' + cam[1:]
     tx = open_tx(a.iface)
-    rx = open_rx_all(a.iface, [a.rx])
+    rx = open_rx_all(a.iface, a.rx)
     print('emulating the monitor for %s (templates from %s)' % (addr(cam), a.pcap), flush=True)
     link_loop(tx, rx, a.iface, tmap, cts, a.seconds, a.interval, fresh=False)
 
@@ -758,6 +767,8 @@ def main():
     ap.add_argument('--pcap', default=os.path.expanduser('~/startcap/ch14.pcap'))
     ap.add_argument('--request-idr', action='store_true',
                     help='ask the camera for periodic key frames (body +26 bit 0x20)')
+    ap.add_argument('--no-sack', action='store_true',
+                    help='leave the selective-ack bitmap zero, so the camera re-sends more (like the monitor)')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     p = sub.add_parser('listen', help='print camera/monitor frames heard')
@@ -771,7 +782,7 @@ def main():
                    help='after the replay, keep polling this many seconds')
     p.add_argument('--camera', default=None, help='addr1 of the camera to keep polling')
     p.add_argument('--interval', type=float, default=0.0075)
-    p.add_argument('--rx', default=None, help='interface to hear the camera on (default: the TX one)')
+    p.add_argument('--rx', action='append', default=None, help='interface to hear the camera on, repeatable (default: the TX one)')
     p.add_argument('--pause', type=float, default=0.0, help='seconds of silence before replaying')
     p.add_argument('--fresh', action='store_true',
                    help='start a new session: rewrite the us token as a just-powered-on monitor would')
@@ -786,7 +797,7 @@ def main():
 
     p = sub.add_parser('link', help='search for the camera, link it, then keep it alive')
     p.add_argument('--camera', required=True, help='addr1 the camera answers to, aa:bb:...')
-    p.add_argument('--rx', default=None, help='interface to hear the camera on (default: the TX one)')
+    p.add_argument('--rx', action='append', default=None, help='interface to hear the camera on, repeatable (default: the TX one)')
     p.add_argument('--seconds', type=float, default=60)
     p.add_argument('--interval', type=float, default=0.0075)
     p.set_defaults(func=cmd_link)
@@ -805,6 +816,8 @@ def main():
     a = ap.parse_args()
     global REQUEST_IDR
     REQUEST_IDR = bool(getattr(a, 'request_idr', False))
+    global SACK_ON
+    SACK_ON = not bool(getattr(a, 'no_sack', False))
     a.func(a)
 
 
