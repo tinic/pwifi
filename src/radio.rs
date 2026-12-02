@@ -1,8 +1,9 @@
 use crate::emulator::{EmulatorConfig, MonitorEmulator, Templates};
 use crate::fmp4::{
-    build_frame_fragment, build_init_segment, build_media_fragment, strip_start_code, us_to_90k,
-    FragSample, SpsInfo,
+    build_frame_fragment, build_init_segment, build_media_fragment, frame_duration_90k,
+    strip_start_code, us_to_90k, FragSample, SpsInfo,
 };
+use crate::proto;
 use crate::radiotap::{build_tx_radiotap, parse_radiotap};
 use crate::reasm::{CompletedFrame, ReasmStats, Reassembler};
 
@@ -23,9 +24,36 @@ use tokio::sync::{broadcast, mpsc};
 
 const TARGET_DRIVER: &str = "mt7601u";
 const CH14_FREQ_MHZ: &str = "2484";
+
+// Live view
 const MAX_GOP_FRAMES: usize = 600;
 const MAX_HLS_SEGMENTS: usize = 18;
 const HLS_TARGET_FRAMES: usize = 30; // ~1 s per fMP4 HLS segment
+const LIVE_CHANNEL_CAPACITY: usize = 256;
+/// Frames/s and kb/s are averaged over this window.
+const THROUGHPUT_WINDOW: Duration = Duration::from_secs(2);
+/// A camera with no frame (or no video) for this long is shown offline (or idle).
+const CAMERA_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LABEL_CHARS: usize = 40;
+
+// Recording
+const PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+/// A recording waits for a key frame to rotate, but no longer than this past its length.
+const MAX_SEGMENT_OVERRUN_SECS: u64 = 60;
+/// Files smaller than this hold no video and are not listed.
+const MIN_RECORDING_BYTES: u64 = 1024;
+
+// Radio loop
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+const RX_BUF_LEN: usize = 4096;
+const SOCKET_RCVBUF: libc::c_int = 4 * 1024 * 1024;
+const SOCKET_SNDBUF: libc::c_int = 8192;
+/// poll() timeout when the emulator is off.
+const IDLE_POLL_MS: i32 = 5;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
+const STATUS_INTERVAL: Duration = Duration::from_millis(500);
+/// Signal strength is the median over the last this-many camera frames.
+const RSSI_WINDOW: usize = 64;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CameraSettings {
@@ -134,7 +162,7 @@ impl CameraHub {
         pair_id: String,
         rec_tx: Option<mpsc::UnboundedSender<Arc<LiveFrame>>>,
     ) -> Self {
-        let (tx, _) = broadcast::channel(256);
+        let (tx, _) = broadcast::channel(LIVE_CHANNEL_CAPACITY);
         let now = Instant::now();
         Self {
             name,
@@ -199,10 +227,7 @@ impl CameraHub {
                 g.pps_raw = pps_s.to_vec();
             }
 
-            let duration_90k = match g.last_pts_90k {
-                Some(prev) if pts_90k > prev && pts_90k - prev < 180_000 => (pts_90k - prev) as u32,
-                _ => 3000, // 30 fps default
-            };
+            let duration_90k = frame_duration_90k(g.last_pts_90k, pts_90k);
             g.last_pts_90k = Some(pts_90k);
 
             let seq = g.frag_seq;
@@ -232,10 +257,9 @@ impl CameraHub {
                 Self::flush_hls_locked(&mut g);
             }
 
-            // Rolling 2 s throughput window
             g.recent_frames.push_back((now, frame.annexb.len()));
             while let Some(&(t0, _)) = g.recent_frames.front() {
-                if now.saturating_duration_since(t0) > Duration::from_secs(2) {
+                if now.saturating_duration_since(t0) > THROUGHPUT_WINDOW {
                     g.recent_frames.pop_front();
                 } else {
                     break;
@@ -311,8 +335,8 @@ impl CameraHub {
 
     pub fn status_json(&self, settings: &CameraSettings, now: Instant) -> CameraStatusJson {
         let g = self.inner.read().unwrap();
-        let online = now.saturating_duration_since(g.last_seen) < Duration::from_secs(5);
-        let streaming = now.saturating_duration_since(g.last_video) < Duration::from_secs(5);
+        let online = now.saturating_duration_since(g.last_seen) < CAMERA_TIMEOUT;
+        let streaming = now.saturating_duration_since(g.last_video) < CAMERA_TIMEOUT;
         let (fps, kbps) = if streaming && g.recent_frames.len() >= 2 {
             let span = now
                 .saturating_duration_since(g.recent_frames.front().unwrap().0)
@@ -448,7 +472,7 @@ impl AppState {
         let mut s = self.settings.write().unwrap();
         let entry = s.entry(cam.to_string()).or_default();
         if let Some(l) = label {
-            entry.label = l.chars().take(40).collect();
+            entry.label = l.chars().take(MAX_LABEL_CHARS).collect();
         }
         if let Some(m) = mirror {
             entry.mirror = m;
@@ -534,11 +558,11 @@ async fn recorder_task(
     }
 
     let mut active: Option<ActiveFile> = None;
-    let mut last_prune = Instant::now() - Duration::from_secs(600);
+    let mut last_prune = Instant::now() - 2 * PRUNE_INTERVAL;
 
     while let Some(lf) = rx.recv().await {
         let now = Instant::now();
-        if now.saturating_duration_since(last_prune) >= Duration::from_secs(300) {
+        if now.saturating_duration_since(last_prune) >= PRUNE_INTERVAL {
             prune_old_recordings(&dir, retain_hours);
             last_prune = now;
         }
@@ -548,7 +572,7 @@ async fn recorder_task(
             Some(af) => {
                 let elapsed = now.saturating_duration_since(af.started_at).as_secs();
                 (elapsed >= seg_secs && lf.frame.is_idr)
-                    || elapsed >= seg_secs + 60
+                    || elapsed >= seg_secs + MAX_SEGMENT_OVERRUN_SECS
                     || (lf.frame.is_idr
                         && (af.vps != lf.frame.vps
                             || af.sps != lf.frame.sps
@@ -649,20 +673,10 @@ pub fn discover_mt7601u() -> Option<String> {
     None
 }
 
+/// Run `iw` or `ip`. The explicit PATH (which Command also uses to find the
+/// program) covers the sbin directories when started from a minimal environment.
 fn run_net_tool(bin: &str, args: &[&str]) -> io::Result<()> {
-    let full = format!("/sbin/{}", bin);
-    let prog = if Path::new(&full).exists() {
-        full.as_str()
-    } else {
-        let usr = format!("/usr/sbin/{}", bin);
-        if Path::new(&usr).exists() {
-            // allocate below
-            bin
-        } else {
-            bin
-        }
-    };
-    let status = Command::new(prog)
+    let status = Command::new(bin)
         .env("PATH", "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin")
         .args(args)
         .status()?;
@@ -704,7 +718,7 @@ pub fn open_raw_socket(iface: &str) -> io::Result<RawFd> {
             return Err(err);
         }
 
-        let rcvbuf: libc::c_int = 4 * 1024 * 1024;
+        let rcvbuf: libc::c_int = SOCKET_RCVBUF;
         let _ = libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
@@ -712,7 +726,7 @@ pub fn open_raw_socket(iface: &str) -> io::Result<RawFd> {
             &rcvbuf as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
-        let sndbuf: libc::c_int = 8192;
+        let sndbuf: libc::c_int = SOCKET_SNDBUF;
         let _ = libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
@@ -776,7 +790,7 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
         .map(|(t, ec)| MonitorEmulator::new(t.clone(), ec.clone()));
 
     let start_epoch = Instant::now();
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; RX_BUF_LEN];
     let mut frames_out = Vec::with_capacity(8);
 
     while !state.shutdown.load(Ordering::Relaxed) {
@@ -790,7 +804,7 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                         r.ready = false;
                         r.error = Some("MT7601U dongle not found".to_string());
                     }
-                    std::thread::sleep(Duration::from_secs(2));
+                    std::thread::sleep(RETRY_DELAY);
                     continue;
                 }
             },
@@ -805,7 +819,7 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                 r.ready = false;
                 r.error = Some(format!("monitor setup failed: {}", e));
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(RETRY_DELAY);
             continue;
         }
 
@@ -819,12 +833,15 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                     r.ready = false;
                     r.error = Some(format!("raw socket failed: {}", e));
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(RETRY_DELAY);
                 continue;
             }
         };
 
-        eprintln!("pwifi: listening on {} (ch14, 2484 MHz)", iface);
+        eprintln!(
+            "pwifi: listening on {} (ch14, {} MHz)",
+            iface, CH14_FREQ_MHZ
+        );
         {
             let mut r = state.radio.write().unwrap();
             r.name = iface.clone();
@@ -834,13 +851,13 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
 
         let mut packets: u64 = 0;
         let mut video_pkts: u64 = 0;
-        let mut rssi_window: VecDeque<i8> = VecDeque::with_capacity(64);
+        let mut rssi_window: VecDeque<i8> = VecDeque::with_capacity(RSSI_WINDOW);
         let mut last_flush = Instant::now();
         let mut last_status = Instant::now();
         let mut fatal_err = false;
 
         while !state.shutdown.load(Ordering::Relaxed) && !fatal_err {
-            let mut timeout_ms = 5i32;
+            let mut timeout_ms = IDLE_POLL_MS;
             if let Some(ref mut emu) = emulator {
                 timeout_ms = emu.tick(Instant::now(), |frame, rate| {
                     send_raw_frame(fd, frame, rate);
@@ -901,25 +918,19 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                     if let Some(ref mut emu) = emulator {
                         emu.on_rx_frame(rt.frame, rt.is_tx_echo, now);
                     }
-                    if rt.is_tx_echo || rt.frame.len() < 24 {
-                        continue;
-                    }
-                    if &rt.frame[16..22] != b"BK7231" {
+                    if rt.is_tx_echo || !proto::is_camera(rt.frame) {
                         continue;
                     }
 
                     packets += 1;
                     if let Some(dbm) = rt.dbm {
-                        if rssi_window.len() >= 64 {
+                        if rssi_window.len() >= RSSI_WINDOW {
                             rssi_window.pop_front();
                         }
                         rssi_window.push_back(dbm);
                     }
 
-                    let pair_id = format!(
-                        "{:02x}{:02x}{:02x}{:02x}",
-                        rt.frame[12], rt.frame[13], rt.frame[14], rt.frame[15]
-                    );
+                    let pair_id = proto::pair_id_hex(rt.frame);
                     let hub = state.get_or_create_hub(&pair_id);
                     let reasm = reasms
                         .entry(pair_id)
@@ -941,7 +952,7 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
             }
 
             let now = Instant::now();
-            if now.saturating_duration_since(last_flush) >= Duration::from_millis(20) {
+            if now.saturating_duration_since(last_flush) >= FLUSH_INTERVAL {
                 last_flush = now;
                 let t_sec = now.saturating_duration_since(start_epoch).as_secs_f64();
                 for (pair_id, reasm) in reasms.iter_mut() {
@@ -956,7 +967,7 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                 }
             }
 
-            if now.saturating_duration_since(last_status) >= Duration::from_millis(500) {
+            if now.saturating_duration_since(last_status) >= STATUS_INTERVAL {
                 last_status = now;
                 let rssi_med = if rssi_window.is_empty() {
                     None
@@ -982,7 +993,7 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
             libc::close(fd);
         }
         if !state.shutdown.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(RETRY_DELAY);
         }
     }
 }
@@ -1017,7 +1028,7 @@ pub fn list_recordings(data_dir: &Path, cam: &str) -> Vec<RecordingInfo> {
             continue;
         };
         let size = meta.len();
-        if size < 1024 {
+        if size < MIN_RECORDING_BYTES {
             continue;
         }
         let mtime = meta.modified().unwrap_or(SystemTime::now());

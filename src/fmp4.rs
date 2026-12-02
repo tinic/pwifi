@@ -544,6 +544,20 @@ pub fn us_to_90k(us: u64) -> u64 {
     (us as u128 * 90_000 / 1_000_000) as u64
 }
 
+/// One frame at 30 fps, in 90 kHz ticks.
+pub const DEFAULT_FRAME_90K: u32 = 3000;
+/// Gaps of 2 s or more between frames are not trusted as durations.
+const MAX_FRAME_GAP_90K: u64 = 180_000;
+
+/// Duration of the previous frame given its pts and this frame's, falling back
+/// to one frame at 30 fps when there is no usable previous pts.
+pub fn frame_duration_90k(prev_pts: Option<u64>, pts: u64) -> u32 {
+    match prev_pts {
+        Some(prev) if pts > prev && pts - prev < MAX_FRAME_GAP_90K => (pts - prev) as u32,
+        _ => DEFAULT_FRAME_90K,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

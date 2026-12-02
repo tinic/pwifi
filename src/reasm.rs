@@ -1,8 +1,24 @@
+use crate::proto::{
+    get_u16, ring_add, ring_dist, FrameHeader, VideoPacket, BLOCK_FIRST_PAYLOAD, BLOCK_HDR_LEN,
+    BLOCK_LEN, BLOCK_TAG, FRAME_HDR_LEN, FRAME_KIND_KEY, NAL_PPS, NAL_SPS, NAL_VPS, RING_UNITS,
+    RING_WINDOW, TAG_DATA, TAG_RING_END, TAG_SKIP, UNIT_LEN,
+};
 use std::collections::BTreeMap;
 
-pub const UNITS: u16 = 2048;
-pub const UNIT_MASK: u16 = UNITS - 1;
-const FRAME_MAGIC: [u8; 3] = [0xcc, 0x99, 0x66];
+/// A unit waiting at the cursor is held at most this long, so that a
+/// retransmitted copy can still replace it.
+const PRESENT_HOLD_MAX_S: f64 = 0.03;
+/// A second copy of a unit arriving later than this counts as a retransmission
+/// even when its bytes are identical (the same packet heard twice is not).
+const RETRANS_GAP_S: f64 = 0.004;
+/// Data blocks claiming a longer payload are treated as corrupt.
+const MAX_BLOCK_PAYLOAD: usize = 65_000;
+/// Upper bound on the initial allocation for one frame.
+const MAX_FRAME_PREALLOC: usize = 256 * 1024;
+/// Timestamp steps at least this large are treated as glitches...
+const MAX_TS_STEP_US: u64 = 2_000_000;
+/// ...and replaced by one frame at 30 fps.
+const DEFAULT_FRAME_US: u64 = 33_333;
 
 #[derive(Debug, Default, Clone)]
 pub struct ReasmStats {
@@ -27,7 +43,7 @@ pub struct CompletedFrame {
 
 struct PendingUnit {
     first_t: f64,
-    raw: [u8; 512],
+    raw: [u8; UNIT_LEN],
 }
 
 struct FrameAcc {
@@ -36,23 +52,6 @@ struct FrameAcc {
     ts_raw: u32,
     data: Vec<u8>,
     broken: bool,
-}
-
-/// Extract raw 512-byte units from a camera video frame (`addr3 = BK7231`, `body[8..10] = c0 c0`).
-pub fn extract_video_units(frame: &[u8]) -> Option<(u16, usize, &[u8])> {
-    if frame.len() < 24 + 512 || frame[0] != 0x08 || &frame[16..22] != b"BK7231" {
-        return None;
-    }
-    let b = &frame[24..];
-    if b.len() < 16 + 512 || &b[8..10] != b"\xc0\xc0" {
-        return None;
-    }
-    let u0 = u16::from_le_bytes([b[0], b[1]]) & UNIT_MASK;
-    let n_units = (b.len() - 16) / 512;
-    if n_units == 0 {
-        return None;
-    }
-    Some((u0, n_units, &b[16..16 + n_units * 512]))
 }
 
 /// Split an Annex-B buffer (`00 00 00 01` or `00 00 01`) into raw NALU payloads (without start codes).
@@ -88,6 +87,7 @@ pub fn split_annexb_nalus(data: &[u8]) -> Vec<Vec<u8>> {
     nalus
 }
 
+/// HEVC `nal_unit_type` of the first NAL unit in an Annex-B buffer.
 pub fn hevc_nal_type_annexb(data: &[u8]) -> Option<u8> {
     if data.len() > 4 && data[0..4] == [0, 0, 0, 1] {
         Some((data[4] >> 1) & 0x3f)
@@ -118,7 +118,7 @@ impl Reassembler {
     pub fn new(hold: f64) -> Self {
         Self {
             hold,
-            present_hold: hold.min(0.03),
+            present_hold: hold.min(PRESENT_HOLD_MAX_S),
             pending: BTreeMap::new(),
             cursor: None,
             blk_rem: 0,
@@ -133,26 +133,31 @@ impl Reassembler {
         }
     }
 
+    /// Feed one 802.11 frame; returns the number of video units it carried.
     pub fn add_packet(&mut self, t: f64, frame: &[u8], out: &mut Vec<CompletedFrame>) -> usize {
-        let Some((u0, n_units, payload)) = extract_video_units(frame) else {
+        let Some(pkt) = VideoPacket::parse(frame) else {
             return 0;
         };
-        for k in 0..n_units {
-            let u = (u0 + k as u16) & UNIT_MASK;
-            let mut raw = [0u8; 512];
-            raw.copy_from_slice(&payload[k * 512..(k + 1) * 512]);
-            self.add_unit(t, u, raw, out);
+        for k in 0..pkt.n_units() {
+            let u = ring_add(pkt.first_unit, k as u16);
+            self.add_unit(t, u, *pkt.unit(k), out);
         }
-        n_units
+        pkt.n_units()
     }
 
-    pub fn add_unit(&mut self, t: f64, unit: u16, raw: [u8; 512], out: &mut Vec<CompletedFrame>) {
+    pub fn add_unit(
+        &mut self,
+        t: f64,
+        unit: u16,
+        raw: [u8; UNIT_LEN],
+        out: &mut Vec<CompletedFrame>,
+    ) {
         let cur = *self.cursor.get_or_insert(unit);
-        if ((unit.wrapping_sub(cur)) & UNIT_MASK) > (UNITS / 2) {
-            return; // late copy of already-consumed unit
+        if ring_dist(cur, unit) > RING_WINDOW {
+            return; // late copy of an already-consumed unit
         }
         if let Some(prev) = self.pending.get_mut(&unit) {
-            if prev.raw != raw || (t - prev.first_t) > 0.004 {
+            if prev.raw != raw || (t - prev.first_t) > RETRANS_GAP_S {
                 self.stats.retrans += 1;
             }
             prev.raw = raw; // newest copy wins
@@ -173,12 +178,12 @@ impl Reassembler {
                 }
                 let raw = self.pending.remove(&cur).unwrap().raw;
                 let step = self.consume_unit(cur, &raw, out);
-                let new_cur = (cur.wrapping_add(step)) & UNIT_MASK;
+                let new_cur = ring_add(cur, step);
                 self.cursor = Some(new_cur);
                 if step > 1 {
                     // Purge any tail units jumped over by a 'Mend' wrap to 0.
                     self.pending
-                        .retain(|&u, _| ((u.wrapping_sub(new_cur)) & UNIT_MASK) <= (UNITS / 2));
+                        .retain(|&u, _| ring_dist(new_cur, u) <= RING_WINDOW);
                 }
             } else {
                 let oldest = self
@@ -192,9 +197,9 @@ impl Reassembler {
                 let nxt = *self
                     .pending
                     .keys()
-                    .min_by_key(|&&u| (u.wrapping_sub(cur)) & UNIT_MASK)
+                    .min_by_key(|&&u| ring_dist(cur, u))
                     .unwrap();
-                self.stats.skipped_units += ((nxt.wrapping_sub(cur)) & UNIT_MASK) as u64;
+                self.stats.skipped_units += ring_dist(cur, nxt) as u64;
                 self.cursor = Some(nxt);
                 self.blk_rem = 0;
                 if let Some(f) = self.frame.as_mut() {
@@ -224,34 +229,33 @@ impl Reassembler {
         }
     }
 
-    fn consume_unit(&mut self, u: u16, raw: &[u8; 512], out: &mut Vec<CompletedFrame>) -> u16 {
+    /// Consume the unit at the cursor; returns how many units to advance.
+    fn consume_unit(&mut self, u: u16, raw: &[u8; UNIT_LEN], out: &mut Vec<CompletedFrame>) -> u16 {
         if self.blk_rem > 0 {
-            let take = self.blk_rem.min(512);
+            let take = self.blk_rem.min(UNIT_LEN);
             self.append_payload(&raw[..take], out);
             self.blk_rem -= take;
             return 1;
         }
-        match &raw[0..4] {
-            b"rdhM" => {
-                let n = u16::from_le_bytes([raw[4], raw[5]]) as usize;
-                if n == 0 || n > 65000 {
+        let tag: &[u8; 4] = raw[BLOCK_TAG].try_into().expect("tag is 4 bytes");
+        match tag {
+            TAG_DATA => {
+                let n = get_u16(raw, BLOCK_LEN) as usize;
+                if n == 0 || n > MAX_BLOCK_PAYLOAD {
                     return 1;
                 }
-                let first_take = n.min(512 - 16);
-                let pl = &raw[16..16 + first_take];
+                let first_take = n.min(BLOCK_FIRST_PAYLOAD);
+                let pl = &raw[BLOCK_HDR_LEN..BLOCK_HDR_LEN + first_take];
                 self.blk_rem = n - first_take;
-                if pl.len() >= 16 && pl[0..3] == FRAME_MAGIC {
+                if let Some(hdr) = FrameHeader::parse(pl) {
                     self.finish_frame(out);
-                    let size =
-                        (pl[5] as usize) | ((pl[6] as usize) << 8) | ((pl[7] as usize) << 16);
-                    let ts_raw = u32::from_le_bytes([pl[8], pl[9], pl[10], pl[11]]);
-                    let mut data = Vec::with_capacity(size.min(262_144));
-                    data.extend_from_slice(&pl[16..]);
-                    let done = data.len() >= size;
+                    let mut data = Vec::with_capacity(hdr.size.min(MAX_FRAME_PREALLOC));
+                    data.extend_from_slice(&pl[FRAME_HDR_LEN..]);
+                    let done = data.len() >= hdr.size;
                     self.frame = Some(FrameAcc {
-                        kind: pl[3],
-                        size,
-                        ts_raw,
+                        kind: hdr.kind,
+                        size: hdr.size,
+                        ts_raw: hdr.ts_us,
                         data,
                         broken: false,
                     });
@@ -263,8 +267,8 @@ impl Reassembler {
                 }
                 1
             }
-            b"dneM" => UNITS - u, // 'Mend': jump directly to unit 0
-            b"pmjM" => 1,         // 'Mjmp': alignment skip
+            TAG_RING_END => RING_UNITS - u, // the next block starts at unit 0
+            TAG_SKIP => 1,                  // alignment padding
             _ => 1,
         }
     }
@@ -280,25 +284,24 @@ impl Reassembler {
             return;
         }
 
-        if let Some(nal_type) = hevc_nal_type_annexb(&f.data) {
-            match nal_type {
-                32 => {
-                    self.vps = Some(f.data);
-                    return;
-                }
-                33 => {
-                    self.sps = Some(f.data);
-                    return;
-                }
-                34 => {
-                    self.pps = Some(f.data);
-                    return;
-                }
-                _ => {}
+        // VPS, SPS and PPS travel as separate tiny frames before each key frame.
+        match hevc_nal_type_annexb(&f.data) {
+            Some(NAL_VPS) => {
+                self.vps = Some(f.data);
+                return;
             }
+            Some(NAL_SPS) => {
+                self.sps = Some(f.data);
+                return;
+            }
+            Some(NAL_PPS) => {
+                self.pps = Some(f.data);
+                return;
+            }
+            _ => {}
         }
 
-        let is_idr = f.kind == 0x44;
+        let is_idr = f.kind == FRAME_KIND_KEY;
         if is_idr {
             self.stats.idr += 1;
             if self.vps.is_none() || self.sps.is_none() || self.pps.is_none() {
@@ -310,7 +313,7 @@ impl Reassembler {
             return;
         }
 
-        // Unwrap 32-bit microsecond timestamp into monotonic 64-bit pts_us.
+        // Unwrap the 32-bit microsecond timestamp into a monotonic 64-bit pts.
         let pts_us = match self.last_ts_raw {
             None => {
                 self.last_ts_raw = Some(f.ts_raw);
@@ -319,11 +322,10 @@ impl Reassembler {
             }
             Some(prev) => {
                 let delta = f.ts_raw.wrapping_sub(prev) as u64;
-                // Guard against bogus jump > 2 s by falling back to 33,333 us (30 fps)
-                let step = if delta > 0 && delta < 2_000_000 {
+                let step = if delta > 0 && delta < MAX_TS_STEP_US {
                     delta
                 } else {
-                    33_333
+                    DEFAULT_FRAME_US
                 };
                 self.last_ts_raw = Some(f.ts_raw);
                 self.pts_us_acc += step;

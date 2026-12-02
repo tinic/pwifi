@@ -27,6 +27,14 @@ const STATIC_MANIFEST: &[u8] = include_bytes!("../pi/web/manifest.webmanifest");
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+// RFC 6455 frame opcodes and bits.
+const WS_FIN: u8 = 0x80;
+const WS_OPCODE_MASK: u8 = 0x0f;
+const WS_TEXT: u8 = 0x01;
+const WS_BINARY: u8 = 0x02;
+const WS_CLOSE: u8 = 0x08;
+const WS_PING: u8 = 0x09;
+
 struct H264Bridge {
     init: Mutex<Option<Bytes>>,
     last_key_frag: Mutex<Option<Bytes>>,
@@ -513,7 +521,7 @@ async fn ws_accept(stream: &mut TcpStream, key: &str) -> std::io::Result<()> {
 
 async fn ws_send(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
     let mut hdr = Vec::with_capacity(10);
-    hdr.push(0x80 | (opcode & 0x0f));
+    hdr.push(WS_FIN | (opcode & WS_OPCODE_MASK));
     let len = payload.len();
     if len < 126 {
         hdr.push(len as u8);
@@ -551,7 +559,7 @@ async fn handle_ws_hevc(
             .unwrap_or_else(|| "hvc1.1.6.L93.B0".into())
     };
     let meta = format!("{{\"codec\":\"{}\"}}", codec_str);
-    ws_send(&mut stream, 0x01, meta.as_bytes()).await?;
+    ws_send(&mut stream, WS_TEXT, meta.as_bytes()).await?;
 
     let mut base_pts_90k: Option<u64> = None;
     let mut out_seq: u32 = 1;
@@ -559,7 +567,7 @@ async fn handle_ws_hevc(
     let mut sent_init = false;
 
     if let Some(init) = init_opt {
-        ws_send(&mut stream, 0x02, &init).await?;
+        ws_send(&mut stream, WS_BINARY, &init).await?;
         sent_init = true;
         if !gop.is_empty() {
             let mut gop_blob = Vec::with_capacity(gop.len() * 4096);
@@ -578,7 +586,7 @@ async fn handle_ws_hevc(
                 gop_blob.extend_from_slice(&frag);
             }
             if !gop_blob.is_empty() {
-                ws_send(&mut stream, 0x02, &gop_blob).await?;
+                ws_send(&mut stream, WS_BINARY, &gop_blob).await?;
             }
         }
     }
@@ -600,7 +608,7 @@ async fn handle_ws_hevc(
                             }
                             let init = { hub.inner.read().unwrap().init_segment.clone() };
                             if let Some(ib) = init {
-                                ws_send(&mut stream, 0x02, &ib).await?;
+                                ws_send(&mut stream, WS_BINARY, &ib).await?;
                                 sent_init = true;
                             } else {
                                 continue;
@@ -617,22 +625,21 @@ async fn handle_ws_hevc(
                         );
                         out_seq = out_seq.wrapping_add(1).max(1);
                         last_sent_seq = lf.seq;
-                        ws_send(&mut stream, 0x02, &frag).await?;
+                        ws_send(&mut stream, WS_BINARY, &frag).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
             _ = ping_iv.tick() => {
-                ws_send(&mut stream, 0x09, &[]).await?;
+                ws_send(&mut stream, WS_PING, &[]).await?;
             }
             rd = stream.read(&mut rbuf) => {
                 match rd {
                     Ok(0) | Err(_) => return Ok(()),
                     Ok(n) => {
-                        // Close frame (opcode 8)
-                        if n >= 2 && (rbuf[0] & 0x0f) == 0x08 {
-                            let _ = ws_send(&mut stream, 0x08, &[]).await;
+                        if n >= 2 && (rbuf[0] & WS_OPCODE_MASK) == WS_CLOSE {
+                            let _ = ws_send(&mut stream, WS_CLOSE, &[]).await;
                             return Ok(());
                         }
                     }
@@ -659,16 +666,16 @@ async fn handle_ws_h264(
     let bridge = get_or_spawn_h264_bridge(pool, hub);
     let mut rx = bridge.tx.subscribe();
 
-    ws_send(&mut stream, 0x01, br#"{"codec":"avc1.42E01F"}"#).await?;
+    ws_send(&mut stream, WS_TEXT, br#"{"codec":"avc1.42E01F"}"#).await?;
 
     let init_opt = bridge.init.lock().unwrap().clone();
     let key_opt = bridge.last_key_frag.lock().unwrap().clone();
     let mut sent_init = false;
     if let Some(init) = init_opt {
-        ws_send(&mut stream, 0x02, &init).await?;
+        ws_send(&mut stream, WS_BINARY, &init).await?;
         sent_init = true;
         if let Some(kf) = key_opt {
-            ws_send(&mut stream, 0x02, &kf).await?;
+            ws_send(&mut stream, WS_BINARY, &kf).await?;
         }
     }
 
@@ -683,27 +690,27 @@ async fn handle_ws_h264(
                         if !sent_init {
                             let init_now = { bridge.init.lock().unwrap().clone() };
                             if let Some(init) = init_now {
-                                ws_send(&mut stream, 0x02, &init).await?;
+                                ws_send(&mut stream, WS_BINARY, &init).await?;
                                 sent_init = true;
                             } else {
                                 continue;
                             }
                         }
-                        ws_send(&mut stream, 0x02, &chunk).await?;
+                        ws_send(&mut stream, WS_BINARY, &chunk).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
             _ = ping_iv.tick() => {
-                ws_send(&mut stream, 0x09, &[]).await?;
+                ws_send(&mut stream, WS_PING, &[]).await?;
             }
             rd = stream.read(&mut rbuf) => {
                 match rd {
                     Ok(0) | Err(_) => return Ok(()),
                     Ok(n) => {
-                        if n >= 2 && (rbuf[0] & 0x0f) == 0x08 {
-                            let _ = ws_send(&mut stream, 0x08, &[]).await;
+                        if n >= 2 && (rbuf[0] & WS_OPCODE_MASK) == WS_CLOSE {
+                            let _ = ws_send(&mut stream, WS_CLOSE, &[]).await;
                             return Ok(());
                         }
                     }
