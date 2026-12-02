@@ -501,7 +501,10 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
         else:
             tmpl, rate = tmap['linked']
             for countdown in (712, 800):
-                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack or 0, tick), rate)
+                # Until a video packet has been seen there is no honest
+                # acknowledgement to send: leave the field as captured rather
+                # than claim unit 0, which makes the camera restart its stream.
+                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack, tick), rate)
                 sent += 1
                 time.sleep(0.0006)
             if cts is not None:

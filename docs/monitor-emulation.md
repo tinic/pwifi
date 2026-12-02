@@ -106,9 +106,12 @@ and makes the receiver independent of a device that is only there to acknowledge
 ## Open work
 
 - **Stop needing a capture.** Linking works from a single captured frame, but the sustained video
-  still wants a recorded session: the camera resends a small window instead of advancing. The next
-  thing to try is starting the acknowledgement pointer from the value in the captured frame rather
-  than from zero, so the camera never sees it go backwards.
+  still wants a recorded session: the camera resends a small window (units 0–73, about 63 times each)
+  instead of advancing, and the pointer stalls near unit 194. Leaving the acknowledgement field at
+  the captured value instead of sending zero was tried and made no difference. What distinguishes the
+  working runs is that the camera linked while receiving a *complete recorded session*; the next
+  thing to compare is the counters and acknowledgements the camera sees during linking, not
+  afterwards.
 - **Reduce the loss.** 611 units were lost in 40 s on one dongle, which costs frames and key frames.
   The usual levers apply: a second dongle merged in, a better antenna, a shorter distance.
 - **Make re-linking automatic.** Today the sync point is tied to the recording; a run that starts
