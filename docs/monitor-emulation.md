@@ -74,7 +74,13 @@ Two bisection results narrow down why, and they are worth knowing on their own:
 So what the camera needs is the search phase's frames *and* the transition that follows them, not
 one without the other. Starting the derived session from the template's own counters instead of
 resetting them helped (`ack` 196 → 314) but did not fix it, and neither did matching the
-byte-for-byte frames or the alternating CCK/OFDM rates of the search burst:
+byte-for-byte frames or the alternating CCK/OFDM rates of the search burst.
+
+One measurement points at the receiver rather than the camera: polling less often makes the
+one-frame path get further before it stalls (`ack` 287 → 475 at a 20 ms poll interval). The
+transmitting dongle cannot receive while it sends, so it may be losing the front of the camera's
+first key frame — which the same camera delivers fine when the run starts by replaying a session at
+the monitor's normal cadence. That is the most promising thing to chase next.
 
 ## What we learned about the link
 
