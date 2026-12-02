@@ -188,6 +188,54 @@ ever, but it does not explain these runs: with nothing missing and the acknowled
 correct cursor, the camera still stops after a single key frame. Whatever gates the next frame sits
 on the camera's transmit side, which is not in the receiver code this section describes.
 
+## What the firmware's transmitter does — and where it isn't
+
+The one-key-frame runs sent us into the camera's **send** side. The important structural fact that
+came out of it: the camera is a two-chip device, and the air scheduling is **not** in the image we
+can read.
+
+- The **Fullhan SoC app** (the `0xA005C000` image) runs the H.265 encoder and the *link control*
+  state machine. It decides **when to ask for a key frame** and keeps the link state, but it does not
+  put frames on the air itself.
+- The **BK7231 radio** runs the 802.11 slave MAC. The app hands it encoded video and reads received
+  packets over an SPI/host-command interface (`func_0xa003e274` builds a request, `func_0xa00383a8`
+  submits it; the depth of the radio's buffer is the "`bk7231_slave_buffer_deep %d> 32`" log, capped
+  at 8 descriptors of `0x98` bytes drained through `FUN_a00b4cc0`). **The per-frame air scheduler —
+  which queued unit may go out in a granted reply window, and how ring space is freed against the
+  consumed cursor — lives in the radio firmware, not here.** That is consistent with the camera being
+  a pure slave: its MAC is in the radio chip.
+
+What the app side *does* show, and it maps straight onto the symptom:
+
+| Function | Role |
+|---|---|
+| `FUN_a00b7a28` | camera-side link service. Tracks a local link state at `+0x8f4` that follows the monitor's **remote state byte** at `+0x37c+0x24` (`0 → 1 → 3`). **On reaching the linked state (remote `== 3`) it calls `FUN_a00b50fc` once.** |
+| `FUN_a00b50fc` | **"Request I-frame."** Calls `FUN_a015c23c(0)` and `FUN_a015c23c(1)` — `FH_VENC_RequestIDR` for channels 0 and 1 — and stamps a timestamp at `+0x7d8`. |
+| `FUN_a00b5248` | applies the monitor's per-poll control struct, and **re-requests an IDR** (calls `FUN_a00b50fc`) on a ~1 s timer, but **only while the monitor's poll byte `+0x37c+0x22` has bit `0x20` set.** |
+
+So "exactly one key frame on link-up, then nothing" is precisely what the app emits by itself: the
+link reaches state 3, one IDR is requested, and no further I-frame is asked for unless the monitor
+keeps asking. The real monitor sustains video because it keeps feeding the camera a live control
+struct every poll; the camera does the rest.
+
+That control struct is the lever the emulator has. Each monitor poll (`type & 0xff00 == 0xa000`)
+carries a **`0x154`-byte block** that the camera copies to `+0x37c` and acts on:
+
+| Offset in the block (`+0x37c + …`) | What the camera reads it for |
+|---|---|
+| `+0x18` | packed image controls: contrast / brightness / mirror / flip / saturation (`FUN_a00b5248` → `mars_Set*`) |
+| `+0x20` low nibble | the active camera-slot / per-cam bitmap; a change drives `FUN_a00b3b80` (rate/mode) |
+| `+0x22` bit `0x20` | **enable periodic I-frame requests** (gates the ~1 s `FUN_a00b50fc` re-request) |
+| `+0x24` | remote link state; `== 3` is "linked" and triggers the one IDR |
+| `+0x26` / `+0x28` | the reply-window countdown / timing |
+
+The practical consequence for the emulator (still Antigravity's code to change, not ours): **replay
+the real monitor's whole `0x154`-byte control block on every poll**, not a static template — in
+particular keep `+0x24` at the linked value and set `+0x22` bit `0x20` so the camera keeps requesting
+I-frames. A field-by-field diff of the emulator's block against a capture of a real monitor poll is
+the fastest way to find what is being dropped. The continuous P-frame scheduling beneath that is in
+the radio firmware; decompiling it means cracking the `gf622a37` radio blob, which is separate work.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
@@ -242,6 +290,12 @@ and makes the receiver independent of a device that is only there to acknowledge
   bitmap merged across both dongles** (first hole `| 0x8000`, and the top of the contiguous run),
   and keep receive loss low enough that retransmissions fill holes. This removes the dependence on a
   complete recording.
+- **Sustain past the first key frame.** With the bitmap ack in place and no holes, the camera still
+  sends one key frame and stops. That gate is on the camera's transmit side (see "What the firmware's
+  transmitter does"): the app emits exactly one IDR on link-up and only re-requests more while the
+  monitor's control block asks it to. Next step is to replay the real monitor's full `0x154`-byte
+  control block on every poll (keep `+0x24` linked, set `+0x22` bit `0x20`) and diff it against a
+  capture; the per-frame air scheduler itself sits in the BK7231 radio firmware.
 - **Reduce the loss.** 611 units were lost in 40 s on one dongle, which costs frames and key frames.
   The usual levers apply: a second dongle merged in, a better antenna, a shorter distance.
 - **Make re-linking automatic.** Today the sync point is tied to the recording; a run that starts
