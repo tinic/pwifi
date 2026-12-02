@@ -190,7 +190,9 @@ def drain_camera(rx, ack):
             continue
         u = packet_units(f)
         if u is not None:
-            end = (u[0] + u[1]) % 2048
+            # +46 carries the last unit received, not the next one expected:
+            # a block starting at 176 covering 3 units is acknowledged as 178.
+            end = (u[0] + u[1] - 1) % 2048
             ack = end if ack is None else advance_ack(ack, end)
     return ack
 
@@ -393,7 +395,7 @@ def pump(rx, ack):
         if len(f) >= 24 + 512:
             u = packet_units(f)
             if u is not None:
-                end = (u[0] + u[1]) % 2048
+                end = (u[0] + u[1] - 1) % 2048
                 ack = end if ack is None else advance_ack(ack, end)
 
 

@@ -208,8 +208,8 @@ Body, 124 bytes, offsets counted from byte 24. The `searching` column applies be
 | +32 | u32 down-counter, echoed by the camera | | |
 | +36 | `d0 02 00 05`: 720 and 1280, the video size | | |
 | +40 | `ff`, then a small counter at +41, then `0a ff` | | |
-| +44 | u16 acknowledgement counter | | |
-| +46 | u16 acknowledgement counter | | |
+| +44 | u16: next unit the monitor expects, with `0x8000` set | | |
+| +46 | u16: last unit the monitor received (0..2047) | | |
 
 The broadcast discovery frames that start a session use addr1 `01:00:00:00:00:00`, a pair ID of zero in addr2, and slot `c0`.
 
@@ -226,8 +226,8 @@ The broadcast discovery frames that start a session use addr1 `01:00:00:00:00:00
 
 ### What an emulator has to get right
 
-- **The acknowledgement counters at +44 and +46 must advance with what was received.** With them frozen, the camera keeps answering polls but its video output collapses: in one 21-second test only 1533 of 4669 large camera frames carried a parsable block, 3066 carried payloads that were not blocks at all, and the parsable frames covered only 117 distinct units — so no key frame ever completed. In a real session about 99% of video frames parse. Driving the counters from the receiver's count is the next step; whether they count packets, 512-byte units or frames is not yet pinned down.
-- **The camera latches its link state.** After a session ends it sits at +14…15 = `00 03` and ignores further polls, even a byte-for-byte replay of a power-on that worked earlier. It accepts a new session after several minutes with no monitor on the air (30 s was not enough), or after a power cycle. A camera that boots with no monitor present — the normal case here — links immediately.
+- **The acknowledgement counters at +44 and +46 must advance with what was received, and they are off by one from each other.** `+46` is the last unit received, inclusive: a block that starts at unit 176 and covers three units is acknowledged as `178`. `+44` is that value plus one, with bit 15 set. Acknowledging `unit + span` — one unit too far — makes the camera stop sending video after a few seconds and fall back to status frames only, so the difference matters.
+- **The handshake is reactive, so a replay has to sync to the camera.** In a recording the camera first answers at 4.015 s and the monitor moves to "heard" four milliseconds later; the transition follows the camera's reply, not the monitor's clock. Replaying it on the recording's schedule fails whenever the camera answers at a different moment, which is why a camera can look "stuck half linked" even though nothing is wrong with it. Hold the replay at the point of the first reply, keep polling while waiting, and continue when the camera answers.
 
 ## Status frames (summary)
 

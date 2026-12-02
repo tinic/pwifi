@@ -83,7 +83,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
   - Tested: unplug the monitor and the camera goes silent at once. It resumes when the monitor comes back.
   - The camera only ever transmits in reply windows that the monitor hands out; see "Link setup and keep-alive" in [docs/protocol.md](docs/protocol.md).
   - The shipped receiver only listens. See [docs/truck-setup.md](docs/truck-setup.md).
-  - An experimental monitor emulator does bring a camera up without the screen, but the picture goes stale; see [docs/monitor-emulation.md](docs/monitor-emulation.md).
+  - An experimental monitor emulator does bring a camera up without the screen, and the video it sends decodes; see [docs/monitor-emulation.md](docs/monitor-emulation.md).
 - **Missed packets turn the picture grey.**
   - The camera sends a full picture only about every 15 seconds; every other frame is a small update to the previous one.
   - If the sniffer misses a frame that the real monitor got, the updates that follow have nothing to build on, so the picture goes grey with moving outlines until the next full picture.
@@ -109,7 +109,7 @@ ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset
 - [ ] Show "monitor off: no camera link" in the web app
 - [ ] Test the web app on more phones and tablets (H.265 support differs between browsers)
 - [x] Find out what the camera does when its original monitor is off: it stops sending
-- [ ] Emulate the monitor so a camera runs without the vendor screen. A camera links and streams, but the acknowledgement loop is unfinished ([monitor-emulation.md](docs/monitor-emulation.md)).
+- [x] Emulate the monitor so a camera runs without the vendor screen ([monitor-emulation.md](docs/monitor-emulation.md), `tools/emulate_monitor.py`). Experimental: it needs a capture for frame templates.
 
 ## Repository layout
 
