@@ -180,7 +180,24 @@ def cmd_listen(a):
 
 
 # --------------------------------------------------------------------- replay
-def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None):
+def sack_bytes(rx_state, ack):
+    """The 288-bit selective-ack bitmap, aligned to the cumulative ack.
+
+    The camera's transmit scheduler walks units from the cumulative ack up to its
+    head and skips the ones whose bit is set here, so a hole the receiver cannot
+    fill gets skipped instead of stalling the whole window. Bit 0 is unit
+    floor(ack/8)*8, which is what the firmware expects.
+    """
+    base = ack & ~7
+    out = bytearray(36)
+    for k in range(288):
+        u = (base + k) & rx_state.MASK
+        if rx_state.bits[u >> 3] & (1 << (u & 7)):
+            out[k >> 3] |= 1 << (k & 7)
+    return bytes(out)
+
+
+def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None, rx_state=None):
     """Copy a real poll and update only the fields that change every cycle.
 
     ack is the cumulative 'next expected unit' pointer the monitor reports in
@@ -204,6 +221,8 @@ def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None
         ack &= 0x7ff
         struct.pack_into('<H', f, 24 + 44, 0x8000 | ((ack + 1) & 0x7ff))
         struct.pack_into('<H', f, 24 + 46, ack)
+        if rx_state is not None:
+            f[24 + 48:24 + 84] = sack_bytes(rx_state, ack)
     return bytes(f)
 
 
@@ -292,7 +311,7 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
             break
         for countdown in (712, 800):
             send(tx, iface, patch_poll(base, cnt, countdown, n, us, token, slot,
-                                       ack if ack is not None else 0, echo[0]), rate)
+                                       ack if ack is not None else 0, echo[0], rx_state), rate)
             sent += 1
             time.sleep(0.0006)
         if cts is not None:
@@ -628,7 +647,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
                 # Until a video packet has been seen there is no honest
                 # acknowledgement to send: leave the field as captured rather
                 # than claim unit 0, which makes the camera restart its stream.
-                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack, echo[0]), rate)
+                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack, echo[0], rx_state), rate)
                 sent += 1
                 time.sleep(0.0006)
             if cts is not None:

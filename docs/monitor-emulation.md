@@ -362,6 +362,29 @@ only true holes, drains the backlog, and should sustain video without locking. T
 
 This is all in readable code; the `gf622a37` radio blob is **not** needed for sustained video.
 
+## The selective-ack bitmap, implemented — and what it showed
+
+The emulator now writes the 288-bit bitmap into body `+48..83`, byte-aligned to the cumulative ack
+(`base = ack & ~7`, bit `k` = unit `base + k`), from the same per-unit bitmap it already keeps. It
+was verified against the real monitor: that field is zero in 24,872 of 25,216 monitor frames and
+carries scattered bits in the other 344, so zeros are normal on a healthy link and the format is
+right.
+
+It made no difference to the stall. What the last run did show is the shape of the problem:
+
+- The camera sent video continuously for **18 s at ~355 packets/s**, but those packets covered only
+  units **0–392** — the same window, about 50 times over — and then it stopped for good.
+- Its head never advanced past 392, so there was nothing new to send and nothing for the bitmap to
+  skip.
+
+Constant retransmission of the entire window means the camera is effectively not seeing the
+acknowledgement at all — not that it disagrees with it. The control block is copied into `+0x37c`
+only when the poll's **type high-nibble changes**, so a stream of polls that all look alike to that
+test could leave the camera reading a stale block (or a consumed, zeroed one) for ever, which is
+exactly what a fixed-window retransmission looks like. The question to answer before more code:
+which byte of the 148-byte poll is the type that test reads, and whether the real monitor toggles it
+on purpose to force the block to refresh.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
