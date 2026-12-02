@@ -11,6 +11,7 @@ local RTSP server (MediaMTX) as cam1, cam2, ... through ffmpeg (no re-encode).
 Needs root (raw sockets). Status is written as JSON to --status for the web UI.
 """
 import argparse
+import atexit
 import json
 import os
 import select
@@ -213,6 +214,35 @@ class Iface:
         self.next_try = 0
 
 
+def start_emulator(a, log):
+    """Run tools/emulate_monitor.py alongside the receiver when asked to.
+
+    The emulator transmits, so it is off unless --emulate is given. It picks up
+    the camera's replies itself, which is why it needs a receive interface.
+    """
+    if not a.emulate:
+        return None
+    if not a.emulate_pcap:
+        log('--emulate needs --emulate-pcap (a capture of a working link)')
+        return None
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'emulate_monitor.py')
+    if not os.path.exists(tool):
+        log('emulate_monitor.py not found next to pwifi_rx.py')
+        return None
+    cmd = [sys.executable, tool, '--iface', a.emulate_iface, '--pcap', a.emulate_pcap,
+           'replay', '--from', '0', '--to', '6', '--sync', '--stream', '3600',
+           '--loop', '--total', '0', '--camera', a.emulate]
+    if a.emulate_rx:
+        cmd += ['--rx', a.emulate_rx]
+    log('emulating the monitor for %s on %s' % (a.emulate, a.emulate_iface))
+    return subprocess.Popen(cmd)
+
+
+def stop_emulator(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--iface', action='append', default=None,
@@ -222,6 +252,12 @@ def main():
     ap.add_argument('--cameras', default='/var/lib/pwifi/cameras.json',
                     help='file that remembers which camera is cam1, cam2, ...')
     ap.add_argument('--status', default='/run/pwifi/status.json', help='status JSON for the web UI')
+    ap.add_argument('--emulate', default=None, metavar='ADDR1',
+                    help="stand in for the vendor monitor for this camera, so it streams with no screen")
+    ap.add_argument('--emulate-pcap', default=None,
+                    help='capture of a working link to replay the handshake from (with --emulate)')
+    ap.add_argument('--emulate-iface', default='wlan1', help='interface to transmit on (with --emulate)')
+    ap.add_argument('--emulate-rx', default=None, help='interface to hear the camera on (with --emulate)')
     a = ap.parse_args()
     a.iface = a.iface or ['auto']
 
@@ -236,6 +272,8 @@ def main():
         names = {}
 
     run(['iw', 'reg', 'set', 'JP'])                  # channel 14 exists only in the JP domain
+    emulator = None                                  # started a little later, once the interfaces are up
+    started = time.time()
     ifaces = {}                                      # name -> Iface
     iface_pkts = {}
     iface_vid = {}
@@ -266,6 +304,12 @@ def main():
 
     last_status = 0
     while True:
+        if emulator is None and a.emulate and time.time() - started > 3:
+            # the receiver takes its interfaces down and up while it settles,
+            # which would kill an emulator that opened its socket any earlier
+            emulator = start_emulator(a, log)
+            if emulator is not None:
+                atexit.register(stop_emulator, emulator)
         now = time.time()
         if now - last_scan > 10:
             last_scan = now

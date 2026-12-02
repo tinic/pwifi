@@ -34,6 +34,8 @@ install -d -o pwifi -g pwifi /var/lib/pwifi /var/lib/pwifi/recordings
 chown -R pwifi:pwifi /var/lib/pwifi
 install -m 755 "$HERE/pwifi_rx.py" "$HERE/pwifi_web.py" /opt/pwifi/
 install -m 644 "$HERE/../tools/pwifi_extract.py" /opt/pwifi/
+# the monitor emulator is optional research code, but ship it when it is there
+[ -f "$HERE/../tools/emulate_monitor.py" ] && install -m 755 "$HERE/../tools/emulate_monitor.py" /opt/pwifi/
 cp -r "$HERE/web/." /opt/pwifi/web/
 [ -f /opt/pwifi/mediamtx.yml ] && cp /opt/pwifi/mediamtx.yml /opt/pwifi/mediamtx.yml.bak
 install -m 644 "$HERE/mediamtx.yml" /opt/pwifi/
@@ -83,6 +85,6 @@ install -m 644 "$HERE"/systemd/pwifi-*.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now pwifi-mediamtx pwifi-rx pwifi-web
 sleep 3
-systemctl --no-pager --lines=0 status pwifi-mediamtx pwifi-rx pwifi-web | grep -E "●|Active"
+systemctl --no-pager --lines=0 status pwifi-mediamtx pwifi-rx pwifi-web | grep -E "â—|Active"
 echo
 echo "Done. Open http://$(hostname).local/ (or http://10.42.0.1/ on the access point)."

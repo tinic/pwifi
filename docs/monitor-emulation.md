@@ -108,16 +108,29 @@ is worth having before going further:
 
 ## Running it
 
+The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
+settle, because it takes them down and up while it starts and that would kill an emulator that
+opened its socket any earlier:
+
 ```sh
-# one dongle transmits, the other listens for the camera's replies
+sudo python3 pi/pwifi_rx.py --iface wlan3 \
+     --emulate <the camera's addr1> --emulate-pcap working-link.pcap \
+     --emulate-iface wlan1 --emulate-rx wlan3
+```
+
+That publishes the camera as usual: in a 50 s run `cam1` came up `online` and `streaming` with 752
+frames, two key frames, and ffmpeg publishing to `rtsp://127.0.0.1:8554/cam1`. Without `--emulate`
+nothing changes, so the shipped service is unaffected.
+
+The emulator can also be run on its own, for experiments:
+
+```sh
 sudo python3 tools/emulate_monitor.py --iface wlan1 --pcap working-link.pcap \
      replay --from 0 --to 6 --sync --stream 3600 --loop --total 3600 \
      --camera <the camera's addr1> --rx wlan3
 ```
 
-`--sync` holds the replay at the camera's first reply, `--stream` keeps it polled and acknowledged,
-and `--loop` links again when the stream stops. Run `pi/pwifi_rx.py --iface wlan3` alongside it and
-the receiver publishes the camera as usual.
+Either way it needs a few seconds of a working link to replay the handshake; see below.
 
 ## Why it matters
 
