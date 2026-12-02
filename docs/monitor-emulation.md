@@ -47,6 +47,19 @@ Two things made the difference, and both were bugs in the emulator rather than i
   (inclusive), `+44` is the next unit expected with `0x8000` set. Acknowledging `unit + span` tells
   the camera that one unit too many arrived, and after a few seconds it stops sending video.
 
+## Deriving the sequence from one frame
+
+A recording of a whole session is not needed to *link*: the three monitor states differ in a
+handful of bytes and the reply-window countdowns are fixed, so `link` derives the search, heard and
+discovery frames from a single captured poll (the camera's addr1, its pair ID and one linked frame
+are enough — 212 bytes of pcap).
+
+Measured: the camera answered, walked `01 00` → `03 01` → `03 03` and started sending video. But
+video did not sustain: the camera then cycled units 0–73 about 63 times each while the
+acknowledgement pointer climbed to 195 and stopped. The working runs all began by replaying a
+*complete recorded session*, including the acknowledgements the camera saw while it was linking, so
+the derived-session path is close but not there yet.
+
 ## What we learned about the link
 
 - **Three states, and the middle one matters:** `+28 = 0` while searching, `+28 = 1` with `+5 = 0`
@@ -92,9 +105,10 @@ and makes the receiver independent of a device that is only there to acknowledge
 
 ## Open work
 
-- **Stop needing a capture.** The tool takes frame templates and the power-on sequence from a
-  recorded pcap. A short "identity" capture — the camera's addr1, its pair ID, and one poll — should
-  be enough to synthesise the rest.
+- **Stop needing a capture.** Linking works from a single captured frame, but the sustained video
+  still wants a recorded session: the camera resends a small window instead of advancing. The next
+  thing to try is starting the acknowledgement pointer from the value in the captured frame rather
+  than from zero, so the camera never sees it go backwards.
 - **Reduce the loss.** 611 units were lost in 40 s on one dongle, which costs frames and key frames.
   The usual levers apply: a second dongle merged in, a better antenna, a shorter distance.
 - **Make re-linking automatic.** Today the sync point is tied to the recording; a run that starts

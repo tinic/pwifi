@@ -361,6 +361,42 @@ def load_templates(path, cam):
     return t, cts
 
 
+def derive_templates(linked, rate=None):
+    """Build the search, heard and discovery frames from one linked frame.
+
+    Only a handful of bytes differ between the monitor's three states, and the
+    reply-window countdowns are fixed, so a single captured poll is enough to
+    impersonate a monitor — a recording of a whole session is not needed.
+    """
+    out = {'linked': (bytes(linked), rate)}
+    for state, link_state in (('search', 0), ('heard', 1)):
+        g = bytearray(linked)
+        g[2:4] = struct.pack('<H', 0x013a)
+        struct.pack_into('<H', g, 24 + 10, 4984)
+        g[24 + 5] = 0
+        struct.pack_into('<H', g, 24 + 6, 0x0000)
+        struct.pack_into('<H', g, 24 + 8, 0x0000)
+        struct.pack_into('<H', g, 24 + 16, 0x0555)
+        g[24 + 28] = link_state
+        g[24 + 30] = 0x0d
+        g[24 + 40:24 + 48] = bytes.fromhex('ff0000ff00800000')
+        out[state] = (bytes(g), rate)
+
+    # The power-on sweep: 14 copies with the descending reply-window countdowns.
+    countdowns = (4984, 5072, 4625, 4360, 3913, 3648, 3201, 2936,
+                  2489, 2224, 1777, 1512, 1065, 800)
+    disc = []
+    for i, cd in enumerate(countdowns):
+        g = bytearray(out['search'][0])
+        g[4:10] = b'\x01\x00\x00\x00\x00\x00'
+        g[10:16] = bytes([0x00, 0xa0, 0, 0, 0, 0])
+        g[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
+        struct.pack_into('<H', g, 24 + 10, cd)
+        disc.append((bytes(g), rate))
+    out['discovery'] = disc
+    return out
+
+
 def packet_units(f):
     """(first unit, units carried) for a camera video packet.
 
@@ -485,9 +521,14 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
 def cmd_link(a):
     cam = bytes.fromhex(a.camera.replace(':', ''))
     tmap, cts = load_templates(a.pcap, cam)
-    for need in ('search', 'heard', 'linked'):
-        if need not in tmap:
-            sys.exit('no %r frame for that camera in %s' % (need, a.pcap))
+    if 'linked' not in tmap:
+        sys.exit('no monitor frame for that camera in %s - point --pcap at any capture '
+                 'that contains a working link' % a.pcap)
+    if not all(k in tmap for k in ('search', 'heard')):
+        tmap.update(derive_templates(tmap['linked'][0], tmap['linked'][1]))
+        print('derived the search/heard frames from one linked frame', flush=True)
+    if cts is None:
+        cts = struct.pack('<BBH', 0xc4, 0x00, 354) + b'\x24' + cam[1:]
     tx = open_tx(a.iface)
     rx = open_rx(a.rx or a.iface)
     print('emulating the monitor for %s (templates from %s)' % (addr(cam), a.pcap), flush=True)
