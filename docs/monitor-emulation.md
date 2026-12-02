@@ -6,9 +6,10 @@ original screen switched off a listener hears nothing at all (see
 the monitor — to send the link-layer frames ourselves so the camera links to the Pi and streams.
 
 Status: **it works.** With the vendor monitor switched off, the emulator brings the camera up, keeps
-it linked, and the video it sends decodes to 1280×720 H.265. The tool is
-[`tools/emulate_monitor.py`](../tools/emulate_monitor.py); it is research code and nothing in `pi/`
-uses it yet.
+it linked, re-links it when it drops, and the video it sends decodes to 1280×720 H.265. It also
+drives a camera that the real receiver (`pi/pwifi_rx.py`, unmodified) is listening to, so cam1 shows
+up streaming in the web app. The tool is [`tools/emulate_monitor.py`](../tools/emulate_monitor.py);
+it is research code and nothing in `pi/` calls it yet.
 
 ## What was done
 
@@ -38,6 +39,8 @@ second dongle listened.
 | Replay held at the camera's first reply, polling while it waits | camera answers in step, links, streams |
 | 40 s run with acknowledgements driven from the received units | ~330 video packets/s throughout, 1907 of 2048 distinct units, 611 units lost |
 | That capture through `tools/pwifi_extract.py` | 1120 frames, 244 written, 1 key frame, then decoded to a 1280×720 image |
+| 45 s run with `pi/pwifi_rx.py` listening on the other dongle | the unmodified receiver published `cam1`: online, streaming, 883 frames, 4.6 MB, one key frame |
+| Three link/stream cycles with `--loop` | re-linked by itself after each 15 s stream; the second and third linked instantly; video in every cycle, gaps only while re-linking |
 
 Two things made the difference, and both were bugs in the emulator rather than in the camera:
 
@@ -85,6 +88,19 @@ is worth having before going further:
 | `GET CAM NUM:%x`, `DIFF CAM NUM:%x vs %x`, `GET NEW CAM NUM:%x`, `dev->camNum=%x` | the camera knows which of the four camera slots it is, and notices when that number changes |
 | `Timeout disconnect: %lld` | the link is dropped on a timer, not only when the monitor disappears |
 | `NO FPS over 10 sec timeout! reboot` | the camera reboots itself if it stops sending video for 10 s |
+
+## Running it
+
+```sh
+# one dongle transmits, the other listens for the camera's replies
+sudo python3 tools/emulate_monitor.py --iface wlan1 --pcap working-link.pcap \
+     replay --from 0 --to 6 --sync --stream 3600 --loop --total 3600 \
+     --camera <the camera's addr1> --rx wlan3
+```
+
+`--sync` holds the replay at the camera's first reply, `--stream` keeps it polled and acknowledged,
+and `--loop` links again when the stream stops. Run `pi/pwifi_rx.py --iface wlan3` alongside it and
+the receiver publishes the camera as usual.
 
 ## Why it matters
 

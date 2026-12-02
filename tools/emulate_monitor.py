@@ -26,6 +26,11 @@ ETH_P_ALL = 0x0003
 RADIOTAP_RATE = 1 << 2
 RADIOTAP_FLAGS = 1 << 1
 
+# Microseconds until the camera's reply window, as the monitor counts them down
+# across a search burst: two interleaved series, most of a millisecond apart.
+SEARCH_COUNTDOWNS = (4984, 5072, 4625, 4360, 3913, 3648, 3201, 2936,
+                     2489, 2224, 1777, 1512, 1065, 800)
+
 
 def radiotap(rate=None, flags=0):
     """Minimal transmit radiotap header: flags + optional rate."""
@@ -178,6 +183,21 @@ def advance_ack(ack, unit):
     return unit if 0 < d < 1024 else ack
 
 
+def ack_packet(ack, unit, span):
+    """Acknowledge a video packet only if it fills the next expected unit.
+
+    A monitor acknowledges a *contiguous* run of units, so jumping the pointer
+    over a unit it never received tells the camera something false. Holding it
+    instead makes the camera resend the gap, which is what we want.
+    """
+    last = (unit + span - 1) % 2048
+    if ack is None:
+        return last
+    expect = (ack + 1) % 2048
+    within = (expect - unit) % 2048 <= (last - unit) % 2048
+    return last if within else ack
+
+
 def drain_camera(rx, ack):
     """Read what the camera sent and advance the ack pointer over its video units."""
     while True:
@@ -190,10 +210,9 @@ def drain_camera(rx, ack):
             continue
         u = packet_units(f)
         if u is not None:
-            # +46 carries the last unit received, not the next one expected:
-            # a block starting at 176 covering 3 units is acknowledged as 178.
-            end = (u[0] + u[1] - 1) % 2048
-            ack = end if ack is None else advance_ack(ack, end)
+            # +46 carries the last unit received, not the next one expected: a
+            # block starting at 176 covering 3 units is acknowledged as 178.
+            ack = ack_packet(ack, u[0], u[1])
     return ack
 
 
@@ -210,6 +229,7 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
     tick = b[41]
     t_end = time.monotonic() + seconds
     last = time.monotonic()
+    last_seen = time.monotonic()
     sent = 0
     while time.monotonic() < t_end:
         now = time.monotonic()
@@ -217,7 +237,13 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
         last = now
         us = (us + int(dt * 1e6)) & 0xffffffff
         token = (token - int(dt * 1e6)) & 0xffffffff
-        ack = drain_camera(rx, ack)
+        seen, ack = pump(rx, ack)
+        if seen:
+            last_seen = now
+        elif now - last_seen > 4:
+            print('%s %s went quiet, stopping the stream so it can be re-linked' % (
+                time.strftime('%H:%M:%S'), addr(cam)), flush=True)
+            break
         for countdown in (712, 800):
             send(tx, iface, patch_poll(base, cnt, countdown, n, us, token, slot,
                                        ack if ack is not None else 0, tick), rate)
@@ -229,8 +255,8 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
         n = (n + 0x10) & 0xff
         tick = (tick + 1) & 0xff
         wait_until(now + interval)
-    print('streamed %d frames in %.0f s (%.0f/s) to %s, ack ended at %s' % (
-        sent, seconds, sent / seconds, addr(cam), 'none' if ack is None else ack), flush=True)
+    print('streamed %d frames in %.0f s to %s, ack ended at %s' % (
+        sent, seconds, addr(cam), 'none' if ack is None else ack), flush=True)
 
 
 def first_camera_frame_time(path):
@@ -272,6 +298,16 @@ def cmd_replay(a):
     print('replaying %d frames over %.2f s (camera first answered at %s s)' % (
         len(frames), frames[-1][0] - frames[0][0],
         'n/a' if reply_at is None else '%.3f' % reply_at), flush=True)
+    deadline = time.monotonic() + a.total if a.total else None
+    while True:
+        replay_cycle(tx, rx, a, frames, reply_at)
+        if not a.loop or (deadline is not None and time.monotonic() >= deadline):
+            break
+        print('%s re-linking' % time.strftime('%H:%M:%S'), flush=True)
+        time.sleep(0.5)
+
+
+def replay_cycle(tx, rx, a, frames, reply_at):
     base = frames[0][0]
     t_wall = time.monotonic() + 0.1
     shift = 0.0
@@ -366,7 +402,7 @@ def derive_templates(linked, rate=None):
 
     Only a handful of bytes differ between the monitor's three states, and the
     reply-window countdowns are fixed, so a single captured poll is enough to
-    impersonate a monitor — a recording of a whole session is not needed.
+    impersonate a monitor â€” a recording of a whole session is not needed.
     """
     out = {'linked': (bytes(linked), rate)}
     for state, link_state in (('search', 0), ('heard', 1)):
@@ -431,8 +467,7 @@ def pump(rx, ack):
         if len(f) >= 24 + 512:
             u = packet_units(f)
             if u is not None:
-                end = (u[0] + u[1] - 1) % 2048
-                ack = end if ack is None else advance_ack(ack, end)
+                ack = ack_packet(ack, u[0], u[1])
 
 
 def send_discovery(tx, iface, tmap, slot, cnt, us, token):
@@ -445,7 +480,7 @@ def send_discovery(tx, iface, tmap, slot, cnt, us, token):
 def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     """Follow the camera through searching -> heard -> linked, like a real monitor.
 
-    A monitor that powers on starts a *new* session: counters from 1 and its µs
+    A monitor that powers on starts a *new* session: counters from 1 and its Âµs
     token near the top of its range, falling. Replaying an old token from a
     recording makes the camera treat the frames as a stale session, so `fresh`
     starts these values over instead of inheriting them from the templates.
@@ -484,20 +519,34 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
 
         if phase == 'search':
             tmpl, rate = tmap.get('search', tmap['linked'])
-            send(tx, iface, patch_poll(tmpl, cnt, None, n, us, token, slot), rate)
-            sent += 1
+            # The monitor sends each search poll as a burst of copies whose
+            # reply-window countdowns run down, so a camera that wakes up mid
+            # burst still knows when to answer. One copy per cycle is not enough
+            # for the camera to set up its side of the stream.
+            for i, cd in enumerate(SEARCH_COUNTDOWNS):
+                f2 = bytearray(patch_poll(tmpl, cnt, cd, n, us, token, slot))
+                f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
+                send(tx, iface, bytes(f2), rate)
+                sent += 1
+                cnt += 1
+                time.sleep(0.0005)
             if seen:
                 phase, phase_at = 'heard', now
                 print('%s camera answered, marking it heard' % time.strftime('%H:%M:%S'), flush=True)
-            period = 0.014
+            period = 0.056
         elif phase == 'heard':
             tmpl, rate = tmap.get('heard', tmap['linked'])
-            send(tx, iface, patch_poll(tmpl, cnt, None, n, us, token, slot), rate)
-            sent += 1
+            for i, cd in enumerate(SEARCH_COUNTDOWNS):
+                f2 = bytearray(patch_poll(tmpl, cnt, cd, n, us, token, slot))
+                f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
+                send(tx, iface, bytes(f2), rate)
+                sent += 1
+                cnt += 1
+                time.sleep(0.0005)
             if now - phase_at > 0.06:
                 phase, phase_at = 'linked', now
                 print('%s linked, polling and acking' % time.strftime('%H:%M:%S'), flush=True)
-            period = 0.014
+            period = 0.056
         else:
             tmpl, rate = tmap['linked']
             for countdown in (712, 800):
@@ -623,6 +672,10 @@ def main():
                    help='start a new session: rewrite the us token as a just-powered-on monitor would')
     p.add_argument('--sync', action='store_true',
                    help='hold the replay at the recorded first camera reply until the camera really answers')
+    p.add_argument('--loop', action='store_true',
+                   help='after the stream ends, link again and keep going')
+    p.add_argument('--total', type=float, default=0.0,
+                   help='with --loop, stop after this many seconds (0 = forever)')
     p.add_argument('-v', '--verbose', action='store_true')
     p.set_defaults(func=cmd_replay)
 
