@@ -30,6 +30,9 @@ RADIOTAP_FLAGS = 1 << 1
 # across a search burst: two interleaved series, most of a millisecond apart.
 SEARCH_COUNTDOWNS = (4984, 5072, 4625, 4360, 3913, 3648, 3201, 2936,
                      2489, 2224, 1777, 1512, 1065, 800)
+# The two rates a search burst alternates between, in radiotap 500 kb/s units.
+RATE_CCK = 11      # 5.5 Mb/s
+RATE_OFDM = 12     # 6 Mb/s
 
 
 def radiotap(rate=None, flags=0):
@@ -406,7 +409,7 @@ def derive_templates(linked, rate=None):
 
     Only a handful of bytes differ between the monitor's three states, and the
     reply-window countdowns are fixed, so a single captured poll is enough to
-    impersonate a monitor ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â a recording of a whole session is not needed.
+    impersonate a monitor us a recording of a whole session is not needed.
     """
     out = {'linked': (bytes(linked), rate)}
     for state, link_state in (('search', 0), ('heard', 1)):
@@ -486,22 +489,26 @@ def pump(rx, ack, echo=None):
 
 def send_discovery(tx, iface, tmap, slot, cnt, us, token):
     """The burst a monitor sends when it powers on: no pair ID, broadcast addr1."""
-    for f, rate in tmap.get('discovery', []):
-        send(tx, iface, patch_poll(f, cnt, None, f[10], us, token, slot), rate)
+    for i, (f, rate) in enumerate(tmap.get('discovery', [])):
+        send(tx, iface, patch_poll(f, cnt, None, f[10], us, token, slot),
+             RATE_CCK if i % 2 == 0 else RATE_OFDM)
         time.sleep(0.0005)
 
 
 def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     """Follow the camera through searching -> heard -> linked, like a real monitor.
 
-    A monitor that powers on starts a *new* session: counters from 1 and its ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Âµs
+    A monitor that powers on starts a *new* session: counters from 1 and its uss
     token near the top of its range, falling. Replaying an old token from a
     recording makes the camera treat the frames as a stale session, so `fresh`
     starts these values over instead of inheriting them from the templates.
     """
     base = tmap['linked'][0]
     slot = base[24 + 4] & 0x0f
-    cnt = 1 if fresh else int.from_bytes(base[24:28], 'little')
+    # The session counter restarts at 1 on every monitor power-on. The us timer
+    # and token never do: they encode the monitor's uptime, and the camera can
+    # check them against each other (+20 + +32 == 0xffffffff).
+    cnt = 1
     us = 0 if fresh else int.from_bytes(base[24 + 20:24 + 24], 'little')
     token = 0xfffe0000 if fresh else int.from_bytes(base[24 + 32:24 + 36], 'little')
     n = 0xa0 if fresh else base[10]
@@ -540,7 +547,8 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
             for i, cd in enumerate(SEARCH_COUNTDOWNS):
                 f2 = bytearray(patch_poll(tmpl, cnt, cd, n, us, token, slot))
                 f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
-                send(tx, iface, bytes(f2), rate)
+                # the monitor alternates a CCK and an OFDM rate between copies
+                send(tx, iface, bytes(f2), RATE_CCK if i % 2 == 0 else RATE_OFDM)
                 sent += 1
                 n = (n + 0x10) & 0xff      # the frame counter advances per copy
                 time.sleep(0.0005)
@@ -553,7 +561,8 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
             for i, cd in enumerate(SEARCH_COUNTDOWNS):
                 f2 = bytearray(patch_poll(tmpl, cnt, cd, n, us, token, slot))
                 f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
-                send(tx, iface, bytes(f2), rate)
+                # the monitor alternates a CCK and an OFDM rate between copies
+                send(tx, iface, bytes(f2), RATE_CCK if i % 2 == 0 else RATE_OFDM)
                 sent += 1
                 n = (n + 0x10) & 0xff      # the frame counter advances per copy
                 time.sleep(0.0005)

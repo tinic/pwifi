@@ -67,12 +67,14 @@ Two bisection results narrow down why, and they are worth knowing on their own:
   the broadcast discovery frames and CTS still links and streams (`ack` reached 920), so an emulator
   does not have to fake the other three slots.
 - **The search phase does matter.** Replaying only the transition and linked frames (4.2–6.0 s of
-  the recording) links but produces no video at all. Every run that sustains starts by replaying the
-  search phase.
+  the recording) links but produces no video at all; replaying only the search phase (0–4.2 s) and
+  then switching to generated polls also produces none. The camera needs the whole sequence — search,
+  the transition, and the first linked polls — which is about 5–6 s of a working link.
 
-So what the camera needs is in the search phase's frames or their timing, not in the later ones.
-Starting the derived session from the template's own counters instead of resetting them helped
-(`ack` 196 → 314) but did not fix it.
+So what the camera needs is the search phase's frames *and* the transition that follows them, not
+one without the other. Starting the derived session from the template's own counters instead of
+resetting them helped (`ack` 196 → 314) but did not fix it, and neither did matching the
+byte-for-byte frames or the alternating CCK/OFDM rates of the search burst:
 
 ## What we learned about the link
 
