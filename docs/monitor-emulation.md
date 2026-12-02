@@ -468,9 +468,25 @@ host-side; it did not:
 | `pwifi_rx` (live) | 1 | 67 | 1203 |
 
 The two agree, so the receiver is not leaving anything on the table that a capture would have
-caught. The few percent lost is over-the-air loss, and it is fatal only because key frames are
-~395 units long. A single radio also spends about 5% of its time transmitting and therefore deaf,
-which is the same order as the loss measured.
+caught.
+
+**But that comparison also hid a bug in both of them.** The parser dropped every packet that begins
+in the middle of a block (no `rdhM` at body +16) — see
+[protocol.md](protocol.md#rdh-m-blocks-body-offset-16-then-every-block-boundary). It does not any
+more, and the effect is large:
+
+| | units lost |
+|---|---|
+| same capture, before the fix | 1149 |
+| same capture, after the fix | **60** |
+| live receiver, 60 s two radios, before | 1778 |
+| live receiver, same setup, after | **175** |
+
+The reporter also processed 2.4× as many packets once those packets were no longer discarded. The
+loss that matters was mostly self-inflicted, and it was invisible because the acknowledgement and
+the reassembly counted units differently: the emulator counted every unit from the transport
+header, the receiver only the ones inside blocks, so the emulator acknowledged units the receiver
+had thrown away and the camera stopped resending them.
 
 The most likely mechanism is that a **single radio is deaf while it transmits**. The poll cycle
 occupies roughly 5% of the time (two 148-byte copies plus a CTS every 7.5 ms), which lines up with

@@ -121,6 +121,15 @@ def video_blocks(frame):
         return
     unit = struct.unpack('<H', b[0:2])[0]
     off = 16
+    if b[off:off + 4] not in (b'rdhM', b'dneM', b'pmjM'):
+        # A packet can begin in the middle of a block that started in an earlier
+        # packet: there is no block header here, and these bytes are simply the
+        # rest of that block. Dropping such packets loses their units and makes
+        # a receiver's view diverge from what it acknowledges.
+        span = (len(b) - off) // 512
+        if span:
+            yield unit, span, b[off:off + span * 512]
+        return
     while off + 16 <= len(b):
         tag = b[off:off + 4]
         if tag == b'rdhM':
