@@ -1,0 +1,15 @@
+[Unit]
+Description=pwifi camera receiver, recorder, RTSP and web server (MT7601U ch14)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# root: raw packet socket, iw monitor-mode setup on ch14, and binding port 80
+EnvironmentFile=-/etc/default/pwifi
+ExecStart=/opt/pwifi/pwifi run --port 80 --rtsp-port 8554 --data-dir /var/lib/pwifi $PWIFI_ARGS
+Restart=always
+RestartSec=2
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

@@ -1,138 +1,112 @@
-# pwifi: watch your VEKOOTO VK7Pro wireless backup camera on a PC
+# pwifi
 
-This project receives the video from a **VEKOOTO VK7Pro wireless backup camera** on an ordinary Linux computer, with a cheap USB WiFi adapter. It doesn't touch the camera or its monitor: it just listens. The same approach will likely work for other wireless cameras built on **Mars Semiconductor "pWiFi"** chips.
+Watch and record **VEKOOTO VK7Pro** (and other Mars Semiconductor "pWiFi") wireless backup cameras on a Raspberry Pi or Linux machine using a single cheap **MT7601U** USB WiFi dongle.
 
-The goals:
+Everything ships as a **single statically linked Rust binary** (`pwifi`) with no external media server or Python runtime required:
 
-1. Decode the camera's video on a Linux machine. **Working.**
-2. Run a small streaming server that hands the video to other programs (VLC, Home Assistant, NVR software). **Working** (RTSP, WebRTC and HLS through MediaMTX).
-3. Run a local web page that shows the live camera view in a browser. **Working:**
-   - live view, picture-in-picture, a grid of cameras;
-   - recordings;
-   - an H.264 copy for browsers without H.265.
+- **Live browser viewer (port 80)** — single camera, picture-in-picture, multi-camera grid, mirror toggle, parking guide lines, and instant `<1 s` startup via cached GOP replay (native H.265 MSE over WebSocket, automatic on-demand H.264 fallback via `ffmpeg`, and native HLS for Safari).
+- **Optional monitor emulator** — talks directly to the camera on channel 14 so you can leave the original vendor screen unplugged.
+- **Continuous recording** — crash-safe 10-minute fragmented MP4 files with automatic 24-hour retention, playable and downloadable in the browser.
+- **RTSP server (port 8554)** — standard `rtsp://<host>:8554/cam1` HEVC stream for VLC, Home Assistant, Frigate, or any NVR.
 
-**Want a tablet in your truck instead of the original screen?** See [docs/truck-setup.md](docs/truck-setup.md). A Raspberry Pi listens to the cameras, records, and runs its own WiFi for a tablet, phone and laptop. It installs with one command.
+## Requirements
 
-## Is this my hardware?
+- **Linux host** — Raspberry Pi (3B+ / 4 / 5 / Zero 2 W, 64-bit) or any Linux PC.
+- **MT7601U USB WiFi dongle** — the inexpensive 150 Mbps USB adapters (`148f:7601`). It is the only chipset supported: it handles channel 14 monitor mode and packet injection out of the box in mainline Linux.
+- **Runtime tools** — `iw` and `ip` (for monitor mode on channel 14), plus `ffmpeg` only if a browser needs the on-demand H.264 fallback.
 
-We are working with the **VEKOOTO VK7Pro**, a wireless reversing camera kit for RVs, trailers, vans and trucks: a monitor plus up to four wireless cameras. Inside the camera:
+## Quick Start
 
-| Part | Chip marking | Actually is |
-|---|---|---|
-| Main processor | Mars **MR6682A** | Fullhan FH88xx camera SoC (ARM + H.265 encoder) |
-| WiFi radio | Mars **MR7917A**-32M | Beken **BK7231N** |
-| Flash | BoyaMicro BY25Q32 | 4 MB SPI NOR |
+### 1. Build
 
-You probably have the same kind of system if any of these are true:
-
-- your camera or monitor says **pWiFi**, or has a **Mars Semiconductor** chip (MR66xx / MR79xx);
-- the monitor shows a firmware version like `V0.33-250220`;
-- a WiFi sniffer on **channel 14 (2484 MHz)** shows frames tagged `BK7231` or `MR6612`. tcpdump prints these as the addresses `42:4b:37:32:33:31` and `4d:52:36:36:31:32`. See [docs/capture-setup.md](docs/capture-setup.md) for how to look.
-
-Other brands selling digital wireless backup cameras, baby monitors or security cameras with Mars chips are good candidates. If you try this on something else, please open an issue and tell us what happened.
-
-## What we found, in plain words
-
-- **The camera talks to its monitor over normal WiFi**, standard 802.11g, but on **channel 14**. Channel 14 is only legal in Japan, so normal WiFi gear never listens there.
-- **No encryption.** The video is in plain data frames that any WiFi adapter in monitor mode can receive.
-- **The video is H.265 (HEVC), 1280×720 at 30 frames per second**, cut into chunks inside a small home-grown packet format. [docs/protocol.md](docs/protocol.md) describes the format byte by byte.
-- **`tools/pwifi_extract.py` turns a WiFi capture into a normal H.265 video stream** that ffmpeg, VLC or ffplay can play.
-
-It took a while to get there. [docs/sdr.md](docs/sdr.md) has the story, including the SDR detour, and [docs/hardware.md](docs/hardware.md) has the teardown and firmware notes.
-
-## Quick start
-
-You need:
-- a Linux machine (a Raspberry Pi works);
-- a USB WiFi adapter that can do monitor mode on channel 14. Tested: any **MT7601U** dongle, the cheap "150 Mbps" kind;
-- `iw`, `tcpdump`, `python3` and `ffmpeg`.
+On the target Linux machine (requires Rust 1.80+):
 
 ```sh
 git clone https://github.com/tinic/pwifi.git
 cd pwifi
-
-# 1. put the adapter (here wlan1) into monitor mode on channel 14
-sudo ./tools/monitor_ch14.sh wlan1
-
-# 2. turn the camera system on, then record a minute
-sudo timeout 60 tcpdump -i wlan1 -w capture.pcap
-
-# 3. pull the video out and make an MP4
-python3 tools/pwifi_extract.py capture.pcap -o video.h265
-ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c copy -tag:v hvc1 video.mp4
+cargo build --release
 ```
 
-Or watch it live:
+Or cross-compile a static ARM64 binary for Raspberry Pi on a fast x86_64 machine:
 
 ```sh
-sudo tcpdump -i wlan1 -U -w - | python3 tools/pwifi_extract.py - | ffplay -flags2 +showall -f hevc -framerate 30 -
+rustup target add aarch64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl
 ```
 
-The picture starts at the next key frame, so **wait up to 15 seconds** for the first image. [docs/capture-setup.md](docs/capture-setup.md) has more detail and troubleshooting.
+The resulting binary (`target/aarch64-unknown-linux-musl/release/pwifi`, ~1.8 MB) is fully self-contained and embeds the web UI.
 
-Need H.264 instead (for example for a browser that can't play H.265)? Re-encode with:
+### 2. Install on a Raspberry Pi
 
 ```sh
-ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c:v libx264 -preset veryfast video_h264.mp4
+sudo ./pi/install.sh --binary /path/to/pwifi
 ```
 
-## Known limitations
+To also have the Pi broadcast its own 5 GHz WiFi access point (`10.42.0.1`) for an in-cab tablet or phone:
 
-- **The original monitor must stay on** (it can be hidden).
-  - It runs the radio link: it acknowledges what it received, and the camera resends what was lost.
-  - Tested: unplug the monitor and the camera goes silent at once. It resumes when the monitor comes back.
-  - The camera only ever transmits in reply windows that the monitor hands out; see "Link setup and keep-alive" in [docs/protocol.md](docs/protocol.md).
-  - The shipped receiver only listens. See [docs/truck-setup.md](docs/truck-setup.md).
-  - An experimental monitor emulator does bring a camera up without the screen, and the video it sends decodes; see [docs/monitor-emulation.md](docs/monitor-emulation.md).
-- **Missed packets turn the picture grey.**
-  - The camera sends a full picture only about every 15 seconds; every other frame is a small update to the previous one.
-  - If the sniffer misses a frame that the real monitor got, the updates that follow have nothing to build on, so the picture goes grey with moving outlines until the next full picture.
-  - Key frames are hit hardest: in a 3-minute test with two dongles merged, 4 of 13 key frames came out incomplete, against 2 of about 5,400 other frames.
-  - A better antenna, a shorter distance, or two adapters merged together helps; see "What a listener loses" in [docs/protocol.md](docs/protocol.md).
-- **Only tested with one camera paired.** The monitor has four camera slots and the Pi receiver separates cameras by pair ID, but only one camera has been tried.
-- **Receive only (today).** The shipped code never transmits, so it can't change channels, request a key frame, or control the camera. Emulating the monitor is experimental; see [docs/monitor-emulation.md](docs/monitor-emulation.md).
+```sh
+sudo ./pi/install.sh --binary /path/to/pwifi --ap MyCameras my-wpa-password
+```
 
-## Roadmap
+Open **`http://<pi-hostname>.local/`** (or **`http://10.42.0.1/`** on the Pi's WiFi) in any browser.
 
-- [x] Identify the radio link (802.11g, channel 14)
-- [x] Work out the video packet format
-- [x] Extract a playable H.265 stream, from a file or live
-- [x] Merge two or more adapters live to fill in missed packets (`pi/pwifi_rx.py`)
-- [x] Split several cameras by pair ID (cam1, cam2, ...). Not yet tested with more than one camera.
-- [x] Streaming server: H.265 as-is, plus an on-demand H.264 copy (MediaMTX)
-- [x] Web app for tablet/phone/laptop: live view, PiP, grid, recordings, guide lines
-- [x] Raspberry Pi packaging: systemd services, access point, one-command install (`pi/install.sh`)
-- [x] Work out how the monitor starts and keeps the link (four camera slots, reply-window polling; [protocol.md](docs/protocol.md))
-- [x] Measure what a listener loses with one and two dongles ([protocol.md](docs/protocol.md))
-- [ ] Recover more of broken key frames (partial decode, combining damaged copies)
-- [ ] Check whether the monitor keeps the link with its LCD disconnected
-- [ ] Show "monitor off: no camera link" in the web app
-- [ ] Test the web app on more phones and tablets (H.265 support differs between browsers)
-- [x] Find out what the camera does when its original monitor is off: it stops sending
-- [x] Emulate the monitor so a camera runs without the vendor screen ([monitor-emulation.md](docs/monitor-emulation.md), `tools/emulate_monitor.py`). Experimental: it needs a capture for frame templates.
+### 3. Running Without the Original Monitor (Optional)
 
-## Repository layout
+By default `pwifi` listens passively while the vendor monitor stays powered on. To replace the vendor screen completely, let `pwifi` emulate it:
 
-| Path | What |
+1. With the camera and original monitor powered on briefly, find your camera's `addr1` and `pair` ID:
+
+   ```sh
+   sudo /opt/pwifi/pwifi listen --seconds 10
+   ```
+
+2. Add those values to `/etc/default/pwifi`:
+
+   ```sh
+   PWIFI_ARGS="--emulate aa:bb:cc:dd:ee:ff --emulate-pair-id 11223344"
+   ```
+
+   *(If you have a monitor capture pcap, you can pass `--emulate-pcap /path/to/identity.pcap` instead of `--emulate-pair-id`.)*
+
+3. Turn off the vendor monitor and restart the service:
+
+   ```sh
+   sudo systemctl restart pwifi
+   ```
+
+## CLI Reference
+
+| Command | Description |
 |---|---|
-| `tools/pwifi_extract.py` | pcap (file or live pipe) → H.265 stream. Standard-library Python only, no dependencies. |
-| `pi/` | The Raspberry Pi receiver/recorder/web app: `install.sh`, `pwifi_rx.py`, `pwifi_web.py`, `web/`, MediaMTX config, systemd units, AIC8800 driver build |
-| `docs/truck-setup.md` | Hardware, install and use of the Pi + tablet setup |
-| `tools/monitor_ch14.sh` | Puts a WiFi adapter into monitor mode on channel 14 |
-| `tools/emulate_monitor.py` | Research tool: sends the monitor's frames so a camera links without the vendor screen (transmits; see the legal note) |
-| `tools/sdr/` | SDR tools used during the investigation (Pluto capture, 802.11a/g decoder) |
-| `docs/protocol.md` | The air protocol and video packet format |
-| `docs/monitor-emulation.md` | Standing in for the monitor to run a camera without the vendor screen (research note) |
-| `docs/capture-setup.md` | Adapter setup, tested adapters, troubleshooting |
-| `docs/hardware.md` | Chips, flash layout, firmware notes |
-| `docs/sdr.md` | How this was figured out with an SDR |
+| `pwifi run [OPTIONS]` | Run the MT7601U receiver, optional monitor emulator, recorder, web server (`:80`), and RTSP server (`:8554`). |
+| `pwifi listen [--seconds 10]` | Passively scan channel 14 and print heard cameras (`addr1`, `pair` ID, RSSI). |
+| `pwifi extract <in.pcap> [out] [--mp4]` | Extract H.265 video (raw Annex-B or fragmented MP4) from a radiotap capture and print packet/loss statistics. |
 
-We don't publish captures or firmware dumps. Captures contain your camera's picture and device IDs, and the firmware is the manufacturer's copyrighted code. If you share captures in an issue, remember they show whatever the camera was pointing at.
+Run `pwifi <subcommand> --help` for all options (`--port`, `--rtsp-port`, `--data-dir`, `--retain-hours`, `--iface`, `--emulate`, etc.).
+
+## Compatible Hardware
+
+Tested with the **VEKOOTO VK7Pro** (1280×720 H.265 at 30 fps, Mars `MR6682A` + `MR7917A` / Beken `BK7231N`). Other wireless backup cameras, RV cameras, or baby monitors using Mars Semiconductor **pWiFi** chips that transmit unencrypted 802.11g frames tagged `BK7231` / `MR6612` on channel 14 (2484 MHz) are likely compatible.
+
+## Documentation
+
+| Guide | Contents |
+|---|---|
+| [docs/truck-setup.md](docs/truck-setup.md) | Raspberry Pi + in-cab tablet setup, AP configuration, and hardware notes |
+| [docs/monitor-emulation.md](docs/monitor-emulation.md) | How monitor emulation works and tuning notes |
+| [docs/protocol.md](docs/protocol.md) | Byte-level 802.11g air protocol and 512-byte ring-buffer video format |
+| [docs/capture-setup.md](docs/capture-setup.md) | Manual channel-14 packet capture and troubleshooting |
+| [docs/hardware.md](docs/hardware.md) | Camera teardown, chip identification, and flash layout |
+| [docs/sdr.md](docs/sdr.md) | Reverse-engineering notes from the original SDR investigation |
+
+> **Privacy note:** Do not attach raw `.pcap` captures to public issues unless you are comfortable sharing both your camera's video frames and its device IDs.
 
 ## Legal
 
-This only receives radio signals from your own equipment. Monitor mode does not transmit. Channel 14 is used here only for listening, and the regulatory domain is switched to Japan only so the driver will tune to it. Check your local rules. Not affiliated with VEKOOTO, Mars Semiconductor, Fullhan or Beken.
+Passive monitor mode does not transmit. Channel 14 (2484 MHz) is enabled via the `JP` regulatory domain so the Linux driver can tune to the frequency the camera already uses. Monitor emulation transmits control frames on channel 14 — check your local radio regulations before enabling `--emulate`.
+
+Not affiliated with VEKOOTO, Mars Semiconductor, Fullhan, or Beken.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

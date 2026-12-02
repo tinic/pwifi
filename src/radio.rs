@@ -1,0 +1,1067 @@
+use crate::emulator::{EmulatorConfig, MonitorEmulator, Templates};
+use crate::fmp4::{
+    build_frame_fragment, build_init_segment, build_media_fragment, strip_start_code, us_to_90k,
+    FragSample, SpsInfo,
+};
+use crate::radiotap::{build_tx_radiotap, parse_radiotap};
+use crate::reasm::{CompletedFrame, ReasmStats, Reassembler};
+
+use bytes::Bytes;
+use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc};
+
+const TARGET_DRIVER: &str = "mt7601u";
+const CH14_FREQ_MHZ: &str = "2484";
+const MAX_GOP_FRAMES: usize = 600;
+const MAX_HLS_SEGMENTS: usize = 18;
+const HLS_TARGET_FRAMES: usize = 30; // ~1 s per fMP4 HLS segment
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CameraSettings {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default)]
+    pub guides: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmulatorStatus {
+    pub phase: String,
+    pub ack: Option<u16>,
+    pub sent: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct InterfaceStatus {
+    pub name: String,
+    pub packets: u64,
+    pub video: u64,
+    pub rssi_dbm: Option<i8>,
+    pub ready: bool,
+    pub error: Option<String>,
+    pub emulator: Option<EmulatorStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CameraStatusJson {
+    pub name: String,
+    pub pair_id: String,
+    pub label: String,
+    pub mirror: bool,
+    pub guides: bool,
+    pub online: bool,
+    pub streaming: bool,
+    pub codec: String,
+    pub width: u16,
+    pub height: u16,
+    pub fps: f64,
+    pub kbps: f64,
+    pub frames: u64,
+    pub kbytes: u64,
+    pub idr: u64,
+    pub incomplete: u64,
+    pub units_lost: u64,
+    pub retrans: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusResponse {
+    pub ts: f64,
+    pub interfaces: HashMap<String, u64>,
+    pub radio: InterfaceStatus,
+    pub cameras: Vec<CameraStatusJson>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveFrame {
+    pub frame: Arc<CompletedFrame>,
+    pub pts_90k: u64,
+    pub duration_90k: u32,
+    pub seq: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct HlsSegment {
+    pub seq: u64,
+    pub duration_secs: f64,
+    pub is_independent: bool,
+    pub data: Bytes,
+}
+
+pub struct CameraHubInner {
+    pub init_segment: Option<Bytes>,
+    pub sps_info: Option<SpsInfo>,
+    pub vps_raw: Vec<u8>,
+    pub sps_raw: Vec<u8>,
+    pub pps_raw: Vec<u8>,
+    pub gop: Vec<Arc<LiveFrame>>,
+    pub hls_segments: VecDeque<HlsSegment>,
+    pub hls_accum: Vec<Arc<LiveFrame>>,
+    pub hls_next_seq: u64,
+    pub frag_seq: u32,
+    pub last_pts_90k: Option<u64>,
+    pub last_seen: Instant,
+    pub last_video: Instant,
+    pub kbytes: u64,
+    pub stats: ReasmStats,
+    pub recent_frames: VecDeque<(Instant, usize)>,
+}
+
+pub struct CameraHub {
+    pub name: String,
+    pub pair_id: String,
+    pub tx: broadcast::Sender<Arc<LiveFrame>>,
+    pub inner: RwLock<CameraHubInner>,
+    rec_tx: Option<mpsc::UnboundedSender<Arc<LiveFrame>>>,
+}
+
+impl CameraHub {
+    pub fn new(
+        name: String,
+        pair_id: String,
+        rec_tx: Option<mpsc::UnboundedSender<Arc<LiveFrame>>>,
+    ) -> Self {
+        let (tx, _) = broadcast::channel(256);
+        let now = Instant::now();
+        Self {
+            name,
+            pair_id,
+            tx,
+            inner: RwLock::new(CameraHubInner {
+                init_segment: None,
+                sps_info: None,
+                vps_raw: Vec::new(),
+                sps_raw: Vec::new(),
+                pps_raw: Vec::new(),
+                gop: Vec::new(),
+                hls_segments: VecDeque::new(),
+                hls_accum: Vec::new(),
+                hls_next_seq: 1,
+                frag_seq: 1,
+                last_pts_90k: None,
+                last_seen: now,
+                last_video: now - Duration::from_secs(60),
+                kbytes: 0,
+                stats: ReasmStats::default(),
+                recent_frames: VecDeque::new(),
+            }),
+            rec_tx,
+        }
+    }
+
+    pub fn touch_seen(&self, now: Instant, stats: &ReasmStats) {
+        if let Ok(mut g) = self.inner.write() {
+            g.last_seen = now;
+            g.stats = stats.clone();
+        }
+    }
+
+    pub fn push_frame(&self, frame: CompletedFrame, stats: &ReasmStats, now: Instant) {
+        let frame = Arc::new(frame);
+        let pts_90k = us_to_90k(frame.pts_us);
+
+        let live = {
+            let mut g = self.inner.write().unwrap();
+            g.last_seen = now;
+            g.last_video = now;
+            g.stats = stats.clone();
+            g.kbytes += (frame.annexb.len() as u64) / 1024;
+
+            let vps_s = strip_start_code(&frame.vps);
+            let sps_s = strip_start_code(&frame.sps);
+            let pps_s = strip_start_code(&frame.pps);
+            if !vps_s.is_empty()
+                && !sps_s.is_empty()
+                && !pps_s.is_empty()
+                && (g.init_segment.is_none()
+                    || g.vps_raw != vps_s
+                    || g.sps_raw != sps_s
+                    || g.pps_raw != pps_s)
+            {
+                let (init, info) = build_init_segment(vps_s, sps_s, pps_s);
+                g.init_segment = Some(Bytes::from(init));
+                g.sps_info = Some(info);
+                g.vps_raw = vps_s.to_vec();
+                g.sps_raw = sps_s.to_vec();
+                g.pps_raw = pps_s.to_vec();
+            }
+
+            let duration_90k = match g.last_pts_90k {
+                Some(prev) if pts_90k > prev && pts_90k - prev < 180_000 => (pts_90k - prev) as u32,
+                _ => 3000, // 30 fps default
+            };
+            g.last_pts_90k = Some(pts_90k);
+
+            let seq = g.frag_seq;
+            g.frag_seq = g.frag_seq.wrapping_add(1).max(1);
+
+            let live = Arc::new(LiveFrame {
+                frame: Arc::clone(&frame),
+                pts_90k,
+                duration_90k,
+                seq,
+            });
+
+            // Maintain current GOP for instant <0.5 s startup
+            if frame.is_idr {
+                g.gop.clear();
+            }
+            if g.gop.len() < MAX_GOP_FRAMES {
+                g.gop.push(Arc::clone(&live));
+            }
+
+            // Maintain rolling fMP4 HLS segments
+            if frame.is_idr && !g.hls_accum.is_empty() {
+                Self::flush_hls_locked(&mut g);
+            }
+            g.hls_accum.push(Arc::clone(&live));
+            if g.hls_accum.len() >= HLS_TARGET_FRAMES {
+                Self::flush_hls_locked(&mut g);
+            }
+
+            // Rolling 2 s throughput window
+            g.recent_frames.push_back((now, frame.annexb.len()));
+            while let Some(&(t0, _)) = g.recent_frames.front() {
+                if now.saturating_duration_since(t0) > Duration::from_secs(2) {
+                    g.recent_frames.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            live
+        };
+
+        let _ = self.tx.send(Arc::clone(&live));
+        if let Some(ref rtx) = self.rec_tx {
+            let _ = rtx.send(live);
+        }
+    }
+
+    fn flush_hls_locked(g: &mut CameraHubInner) {
+        if g.hls_accum.is_empty() {
+            return;
+        }
+        let base_pts = g.hls_accum[0].pts_90k;
+        let is_indep = g.hls_accum[0].frame.is_idr;
+        let mut total_ticks: u64 = 0;
+        let samples: Vec<FragSample<'_>> = g
+            .hls_accum
+            .iter()
+            .map(|lf| {
+                total_ticks += lf.duration_90k as u64;
+                FragSample {
+                    duration_90k: lf.duration_90k,
+                    is_idr: lf.frame.is_idr,
+                    nalus: &lf.frame.nalus,
+                }
+            })
+            .collect();
+        let seq = g.hls_next_seq;
+        g.hls_next_seq += 1;
+        let data = build_media_fragment(seq as u32, base_pts, &samples);
+        g.hls_segments.push_back(HlsSegment {
+            seq,
+            duration_secs: (total_ticks as f64 / 90_000.0).max(0.1),
+            is_independent: is_indep,
+            data: Bytes::from(data),
+        });
+        while g.hls_segments.len() > MAX_HLS_SEGMENTS {
+            g.hls_segments.pop_front();
+        }
+        g.hls_accum.clear();
+    }
+
+    /// Snapshot `(init_segment, gop_frames)` plus a live receiver so a new client
+    /// starts playing immediately with zero gaps.
+    pub fn subscribe_with_gop(
+        &self,
+    ) -> (Option<Bytes>, Vec<Arc<LiveFrame>>, broadcast::Receiver<Arc<LiveFrame>>) {
+        let rx = self.tx.subscribe();
+        let g = self.inner.read().unwrap();
+        (g.init_segment.clone(), g.gop.clone(), rx)
+    }
+
+    pub fn sprop_params(&self) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let g = self.inner.read().unwrap();
+        if g.vps_raw.is_empty() || g.sps_raw.is_empty() || g.pps_raw.is_empty() {
+            None
+        } else {
+            Some((g.vps_raw.clone(), g.sps_raw.clone(), g.pps_raw.clone()))
+        }
+    }
+
+    pub fn hls_snapshot(&self) -> (Option<Bytes>, Vec<HlsSegment>) {
+        let g = self.inner.read().unwrap();
+        (g.init_segment.clone(), g.hls_segments.iter().cloned().collect())
+    }
+
+    pub fn status_json(&self, settings: &CameraSettings, now: Instant) -> CameraStatusJson {
+        let g = self.inner.read().unwrap();
+        let online = now.saturating_duration_since(g.last_seen) < Duration::from_secs(5);
+        let streaming = now.saturating_duration_since(g.last_video) < Duration::from_secs(5);
+        let (fps, kbps) = if streaming && g.recent_frames.len() >= 2 {
+            let span = now
+                .saturating_duration_since(g.recent_frames.front().unwrap().0)
+                .as_secs_f64()
+                .max(0.2);
+            let bytes: usize = g.recent_frames.iter().map(|&(_, b)| b).sum();
+            (
+                (g.recent_frames.len() as f64 / span * 10.0).round() / 10.0,
+                (bytes as f64 * 8.0 / 1000.0 / span).round(),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let info = g.sps_info.clone().unwrap_or_default();
+        CameraStatusJson {
+            name: self.name.clone(),
+            pair_id: self.pair_id.clone(),
+            label: settings.label.clone(),
+            mirror: settings.mirror,
+            guides: settings.guides,
+            online,
+            streaming,
+            codec: info.codec_string(),
+            width: info.width,
+            height: info.height,
+            fps,
+            kbps,
+            frames: g.stats.written,
+            kbytes: g.kbytes,
+            idr: g.stats.idr,
+            incomplete: g.stats.broken,
+            units_lost: g.stats.skipped_units,
+            retrans: g.stats.retrans,
+        }
+    }
+}
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub retain_hours: f64,
+    pub record_segment_secs: u64,
+    pub settings: RwLock<HashMap<String, CameraSettings>>,
+    pub pair_to_name: RwLock<HashMap<String, String>>,
+    pub hubs: RwLock<HashMap<String, Arc<CameraHub>>>,
+    pub radio: RwLock<InterfaceStatus>,
+    pub shutdown: AtomicBool,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl AppState {
+    pub fn new(
+        data_dir: PathBuf,
+        retain_hours: f64,
+        record_segment_secs: u64,
+        rt_handle: tokio::runtime::Handle,
+    ) -> Arc<Self> {
+        let _ = fs::create_dir_all(&data_dir);
+        let settings = load_json(&data_dir.join("settings.json")).unwrap_or_default();
+        let pair_to_name: HashMap<String, String> =
+            load_json(&data_dir.join("cameras.json")).unwrap_or_default();
+
+        Arc::new(Self {
+            data_dir,
+            retain_hours,
+            record_segment_secs,
+            settings: RwLock::new(settings),
+            pair_to_name: RwLock::new(pair_to_name),
+            hubs: RwLock::new(HashMap::new()),
+            radio: RwLock::new(InterfaceStatus::default()),
+            shutdown: AtomicBool::new(false),
+            rt_handle,
+        })
+    }
+
+    pub fn get_or_create_hub(&self, pair_id: &str) -> Arc<CameraHub> {
+        let cam_name = {
+            let mut map = self.pair_to_name.write().unwrap();
+            if let Some(existing) = map.get(pair_id) {
+                existing.clone()
+            } else {
+                let mut idx = 1usize;
+                let existing_names: std::collections::HashSet<&String> = map.values().collect();
+                while existing_names.contains(&format!("cam{}", idx)) {
+                    idx += 1;
+                }
+                let name = format!("cam{}", idx);
+                map.insert(pair_id.to_string(), name.clone());
+                let _ = save_json_atomic(&self.data_dir.join("cameras.json"), &*map);
+                eprintln!("pwifi: discovered camera {} (pair {})", name, pair_id);
+                name
+            }
+        };
+
+        if let Some(hub) = self.hubs.read().unwrap().get(&cam_name) {
+            return Arc::clone(hub);
+        }
+
+        let mut hubs = self.hubs.write().unwrap();
+        if let Some(hub) = hubs.get(&cam_name) {
+            return Arc::clone(hub);
+        }
+
+        let rec_tx = if self.retain_hours > 0.0 {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let rec_dir = self.data_dir.join("recordings").join(&cam_name);
+            let seg_secs = self.record_segment_secs;
+            let retain_h = self.retain_hours;
+            let name_clone = cam_name.clone();
+            self.rt_handle.spawn(async move {
+                recorder_task(name_clone, rec_dir, seg_secs, retain_h, rx).await;
+            });
+            Some(tx)
+        } else {
+            None
+        };
+
+        let hub = Arc::new(CameraHub::new(cam_name.clone(), pair_id.to_string(), rec_tx));
+        hubs.insert(cam_name, Arc::clone(&hub));
+        hub
+    }
+
+    pub fn get_hub(&self, name: &str) -> Option<Arc<CameraHub>> {
+        self.hubs.read().unwrap().get(name).cloned()
+    }
+
+    pub fn update_camera_settings(
+        &self,
+        cam: &str,
+        label: Option<String>,
+        mirror: Option<bool>,
+        guides: Option<bool>,
+    ) -> io::Result<()> {
+        let mut s = self.settings.write().unwrap();
+        let entry = s.entry(cam.to_string()).or_default();
+        if let Some(l) = label {
+            entry.label = l.chars().take(40).collect();
+        }
+        if let Some(m) = mirror {
+            entry.mirror = m;
+        }
+        if let Some(g) = guides {
+            entry.guides = g;
+        }
+        save_json_atomic(&self.data_dir.join("settings.json"), &*s)
+    }
+
+    pub fn status_snapshot(&self) -> StatusResponse {
+        let now = Instant::now();
+        let radio = self.radio.read().unwrap().clone();
+        let settings = self.settings.read().unwrap().clone();
+        let hubs: Vec<Arc<CameraHub>> = self.hubs.read().unwrap().values().cloned().collect();
+
+        let mut cameras: Vec<CameraStatusJson> = hubs
+            .iter()
+            .map(|h| {
+                let st = settings.get(&h.name).cloned().unwrap_or_default();
+                h.status_json(&st, now)
+            })
+            .collect();
+        cameras.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut interfaces = HashMap::new();
+        if !radio.name.is_empty() {
+            interfaces.insert(radio.name.clone(), radio.packets);
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+
+        StatusResponse {
+            ts,
+            interfaces,
+            radio,
+            cameras,
+        }
+    }
+}
+
+fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(val)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Background continuous fMP4 recorder for one camera. Runs off the radio thread.
+async fn recorder_task(
+    cam_name: String,
+    dir: PathBuf,
+    seg_secs: u64,
+    retain_hours: f64,
+    mut rx: mpsc::UnboundedReceiver<Arc<LiveFrame>>,
+) {
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("pwifi: recorder {} mkdir {:?} failed: {}", cam_name, dir, e);
+        return;
+    }
+
+    struct ActiveFile {
+        file: File,
+        started_at: Instant,
+        base_pts_90k: u64,
+        seq: u32,
+        vps: Vec<u8>,
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+    }
+
+    let mut active: Option<ActiveFile> = None;
+    let mut last_prune = Instant::now() - Duration::from_secs(600);
+
+    while let Some(lf) = rx.recv().await {
+        let now = Instant::now();
+        if now.saturating_duration_since(last_prune) >= Duration::from_secs(300) {
+            prune_old_recordings(&dir, retain_hours);
+            last_prune = now;
+        }
+
+        let need_rotate = match &active {
+            None => lf.frame.is_idr,
+            Some(af) => {
+                let elapsed = now.saturating_duration_since(af.started_at).as_secs();
+                (elapsed >= seg_secs && lf.frame.is_idr)
+                    || elapsed >= seg_secs + 60
+                    || (lf.frame.is_idr
+                        && (af.vps != lf.frame.vps
+                            || af.sps != lf.frame.sps
+                            || af.pps != lf.frame.pps))
+            }
+        };
+
+        if need_rotate {
+            active = None;
+            if lf.frame.is_idr {
+                let vps = strip_start_code(&lf.frame.vps);
+                let sps = strip_start_code(&lf.frame.sps);
+                let pps = strip_start_code(&lf.frame.pps);
+                if !vps.is_empty() && !sps.is_empty() && !pps.is_empty() {
+                    let fname = format!("{}.mp4", Local::now().format("%Y-%m-%d_%H-%M-%S"));
+                    let path = dir.join(&fname);
+                    match File::create(&path) {
+                        Ok(mut file) => {
+                            let (init, _) = build_init_segment(vps, sps, pps);
+                            if file.write_all(&init).is_ok() {
+                                active = Some(ActiveFile {
+                                    file,
+                                    started_at: now,
+                                    base_pts_90k: lf.pts_90k,
+                                    seq: 1,
+                                    vps: lf.frame.vps.clone(),
+                                    sps: lf.frame.sps.clone(),
+                                    pps: lf.frame.pps.clone(),
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("pwifi: recorder {} create {:?}: {}", cam_name, path, e);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(af) = active.as_mut() {
+            let rel_pts = lf.pts_90k.saturating_sub(af.base_pts_90k);
+            let frag = build_frame_fragment(
+                af.seq,
+                rel_pts,
+                lf.duration_90k,
+                lf.frame.is_idr,
+                &lf.frame.nalus,
+            );
+            af.seq = af.seq.wrapping_add(1).max(1);
+            if let Err(e) = af.file.write_all(&frag) {
+                eprintln!("pwifi: recorder {} write error: {}", cam_name, e);
+                active = None;
+            }
+        }
+    }
+}
+
+fn prune_old_recordings(dir: &Path, retain_hours: f64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs_f64(retain_hours * 3600.0))
+        .unwrap_or(UNIX_EPOCH);
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("mp4") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(mtime) = meta.modified() {
+                if mtime < cutoff {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Discover the MT7601U wireless interface via `/sys/class/net/*/device/driver`.
+pub fn discover_mt7601u() -> Option<String> {
+    let mut names: Vec<String> = fs::read_dir("/sys/class/net")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    for name in names {
+        let drv = PathBuf::from("/sys/class/net")
+            .join(&name)
+            .join("device/driver");
+        if let Ok(target) = fs::read_link(&drv) {
+            if target.file_name().and_then(|s| s.to_str()) == Some(TARGET_DRIVER) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn run_net_tool(bin: &str, args: &[&str]) -> io::Result<()> {
+    let full = format!("/sbin/{}", bin);
+    let prog = if Path::new(&full).exists() {
+        full.as_str()
+    } else {
+        let usr = format!("/usr/sbin/{}", bin);
+        if Path::new(&usr).exists() {
+            // allocate below
+            bin
+        } else {
+            bin
+        }
+    };
+    let status = Command::new(prog)
+        .env("PATH", "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin")
+        .args(args)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("{} {:?} exited with {}", bin, args, status),
+        ))
+    }
+}
+
+/// Put the MT7601U interface into monitor mode on channel 14 (2484 MHz).
+pub fn setup_monitor_ch14(iface: &str) -> io::Result<()> {
+    let _ = run_net_tool("iw", &["reg", "set", "JP"]);
+    run_net_tool("ip", &["link", "set", iface, "down"])?;
+    run_net_tool("iw", &["dev", iface, "set", "type", "monitor"])?;
+    run_net_tool("ip", &["link", "set", iface, "up"])?;
+    run_net_tool("iw", &["dev", iface, "set", "freq", CH14_FREQ_MHZ])?;
+    Ok(())
+}
+
+/// Open a non-blocking `AF_PACKET` `SOCK_RAW` socket bound to `iface`.
+pub fn open_raw_socket(iface: &str) -> io::Result<RawFd> {
+    unsafe {
+        let proto = (libc::ETH_P_ALL as u16).to_be() as libc::c_int;
+        let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let cname = CString::new(iface)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid iface name"))?;
+        let ifindex = libc::if_nametoindex(cname.as_ptr());
+        if ifindex == 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+
+        let rcvbuf: libc::c_int = 4 * 1024 * 1024;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &rcvbuf as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let sndbuf: libc::c_int = 8192;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &sndbuf as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+
+        let mut sll: libc::sockaddr_ll = std::mem::zeroed();
+        sll.sll_family = libc::AF_PACKET as u16;
+        sll.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+        sll.sll_ifindex = ifindex as i32;
+
+        if libc::bind(
+            fd,
+            &sll as *const libc::sockaddr_ll as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        ) < 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+
+        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+
+        Ok(fd)
+    }
+}
+
+fn send_raw_frame(fd: RawFd, frame: &[u8], rate: Option<u8>) {
+    let rt = build_tx_radiotap(rate, 0);
+    let mut pkt = Vec::with_capacity(rt.len() + frame.len());
+    pkt.extend_from_slice(&rt);
+    pkt.extend_from_slice(frame);
+    unsafe {
+        let _ = libc::send(
+            fd,
+            pkt.as_ptr() as *const libc::c_void,
+            pkt.len(),
+            libc::MSG_DONTWAIT,
+        );
+    }
+}
+
+pub struct RadioConfig {
+    pub iface: Option<String>,
+    pub hold: f64,
+    pub emulate: Option<(Templates, EmulatorConfig)>,
+}
+
+/// Main dedicated OS thread for MT7601U capture, monitor emulation, and reassembly.
+pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
+    let mut reasms: HashMap<String, Reassembler> = HashMap::new();
+    let mut emulator = cfg
+        .emulate
+        .as_ref()
+        .map(|(t, ec)| MonitorEmulator::new(t.clone(), ec.clone()));
+
+    let start_epoch = Instant::now();
+    let mut buf = vec![0u8; 4096];
+    let mut frames_out = Vec::with_capacity(8);
+
+    while !state.shutdown.load(Ordering::Relaxed) {
+        let iface = match &cfg.iface {
+            Some(i) => i.clone(),
+            None => match discover_mt7601u() {
+                Some(i) => i,
+                None => {
+                    {
+                        let mut r = state.radio.write().unwrap();
+                        r.ready = false;
+                        r.error = Some("MT7601U dongle not found".to_string());
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            },
+        };
+
+        eprintln!("pwifi: configuring MT7601U interface {} on channel 14", iface);
+        if let Err(e) = setup_monitor_ch14(&iface) {
+            eprintln!("pwifi: monitor setup on {} failed: {}", iface, e);
+            {
+                let mut r = state.radio.write().unwrap();
+                r.name = iface.clone();
+                r.ready = false;
+                r.error = Some(format!("monitor setup failed: {}", e));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+
+        let fd = match open_raw_socket(&iface) {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("pwifi: raw socket on {} failed: {}", iface, e);
+                {
+                    let mut r = state.radio.write().unwrap();
+                    r.name = iface.clone();
+                    r.ready = false;
+                    r.error = Some(format!("raw socket failed: {}", e));
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+
+        eprintln!("pwifi: listening on {} (ch14, 2484 MHz)", iface);
+        {
+            let mut r = state.radio.write().unwrap();
+            r.name = iface.clone();
+            r.ready = true;
+            r.error = None;
+        }
+
+        let mut packets: u64 = 0;
+        let mut video_pkts: u64 = 0;
+        let mut rssi_window: VecDeque<i8> = VecDeque::with_capacity(64);
+        let mut last_flush = Instant::now();
+        let mut last_status = Instant::now();
+        let mut fatal_err = false;
+
+        while !state.shutdown.load(Ordering::Relaxed) && !fatal_err {
+            let mut timeout_ms = 5i32;
+            if let Some(ref mut emu) = emulator {
+                timeout_ms = emu.tick(Instant::now(), |frame, rate| {
+                    send_raw_frame(fd, frame, rate);
+                });
+            }
+
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if pr < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    eprintln!("pwifi: poll error on {}: {}", iface, err);
+                    fatal_err = true;
+                }
+                continue;
+            }
+
+            if pr > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                eprintln!("pwifi: interface {} socket error/hangup, reopening", iface);
+                fatal_err = true;
+                continue;
+            }
+
+            if pr > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                loop {
+                    let n = unsafe {
+                        libc::recv(
+                            fd,
+                            buf.as_mut_ptr() as *mut libc::c_void,
+                            buf.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.kind() == io::ErrorKind::Interrupted
+                        {
+                            break;
+                        }
+                        eprintln!("pwifi: recv error on {}: {}", iface, err);
+                        fatal_err = true;
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    let pkt = &buf[..n as usize];
+                    let Some(rt) = parse_radiotap(pkt) else {
+                        continue;
+                    };
+                    let now = Instant::now();
+
+                    if let Some(ref mut emu) = emulator {
+                        emu.on_rx_frame(rt.frame, rt.is_tx_echo, now);
+                    }
+                    if rt.is_tx_echo || rt.frame.len() < 24 {
+                        continue;
+                    }
+                    if &rt.frame[16..22] != b"BK7231" {
+                        continue;
+                    }
+
+                    packets += 1;
+                    if let Some(dbm) = rt.dbm {
+                        if rssi_window.len() >= 64 {
+                            rssi_window.pop_front();
+                        }
+                        rssi_window.push_back(dbm);
+                    }
+
+                    let pair_id = format!(
+                        "{:02x}{:02x}{:02x}{:02x}",
+                        rt.frame[12], rt.frame[13], rt.frame[14], rt.frame[15]
+                    );
+                    let hub = state.get_or_create_hub(&pair_id);
+                    let reasm = reasms
+                        .entry(pair_id)
+                        .or_insert_with(|| Reassembler::new(cfg.hold));
+
+                    let t_sec = now.saturating_duration_since(start_epoch).as_secs_f64();
+                    frames_out.clear();
+                    let units = reasm.add_packet(t_sec, rt.frame, &mut frames_out);
+                    if units > 0 {
+                        video_pkts += 1;
+                    } else {
+                        hub.touch_seen(now, &reasm.stats);
+                    }
+
+                    for cf in frames_out.drain(..) {
+                        hub.push_frame(cf, &reasm.stats, now);
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if now.saturating_duration_since(last_flush) >= Duration::from_millis(20) {
+                last_flush = now;
+                let t_sec = now.saturating_duration_since(start_epoch).as_secs_f64();
+                for (pair_id, reasm) in reasms.iter_mut() {
+                    frames_out.clear();
+                    reasm.flush(t_sec, false, &mut frames_out);
+                    if !frames_out.is_empty() {
+                        let hub = state.get_or_create_hub(pair_id);
+                        for cf in frames_out.drain(..) {
+                            hub.push_frame(cf, &reasm.stats, now);
+                        }
+                    }
+                }
+            }
+
+            if now.saturating_duration_since(last_status) >= Duration::from_millis(500) {
+                last_status = now;
+                let rssi_med = if rssi_window.is_empty() {
+                    None
+                } else {
+                    let mut v: Vec<i8> = rssi_window.iter().copied().collect();
+                    v.sort_unstable();
+                    Some(v[v.len() / 2])
+                };
+                let emu_st = emulator.as_ref().map(|e| EmulatorStatus {
+                    phase: e.phase.as_str().to_string(),
+                    ack: e.rx_state.ack(),
+                    sent: e.sent,
+                });
+                let mut r = state.radio.write().unwrap();
+                r.packets = packets;
+                r.video = video_pkts;
+                r.rssi_dbm = rssi_med;
+                r.emulator = emu_st;
+            }
+        }
+
+        unsafe {
+            libc::close(fd);
+        }
+        if !state.shutdown.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
+/// List recorded `.mp4` files for a camera under `<data_dir>/recordings/<cam>/`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordingInfo {
+    pub file: String,
+    pub start: String,
+    pub size: u64,
+    pub duration: f64,
+}
+
+pub fn list_recordings(data_dir: &Path, cam: &str) -> Vec<RecordingInfo> {
+    if !is_safe_cam_name(cam) {
+        return Vec::new();
+    }
+    let dir = data_dir.join("recordings").join(cam);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("mp4") {
+            continue;
+        }
+        let Ok(fname) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let size = meta.len();
+        if size < 1024 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(SystemTime::now());
+        let start_dt = parse_recording_filename_time(&fname).unwrap_or_else(|| {
+            DateTime::<Utc>::from(mtime)
+        });
+        let end_dt = DateTime::<Utc>::from(mtime);
+        let dur = (end_dt - start_dt).num_seconds().max(1) as f64;
+        out.push(RecordingInfo {
+            file: fname,
+            start: start_dt.to_rfc3339(),
+            size,
+            duration: dur,
+        });
+    }
+    out.sort_by(|a, b| a.file.cmp(&b.file));
+    out
+}
+
+fn parse_recording_filename_time(fname: &str) -> Option<DateTime<Utc>> {
+    let stem = fname.strip_suffix(".mp4")?;
+    // Supports "2026-04-16_12-00-00" or MediaMTX-style "2026-04-16_12-00-00-123456"
+    let base = if stem.len() >= 19 { &stem[..19] } else { stem };
+    let naive = chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%d_%H-%M-%S").ok()?;
+    naive
+        .and_local_timezone(Local)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub fn is_safe_cam_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+pub fn is_safe_filename(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.ends_with(".mp4")
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}

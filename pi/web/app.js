@@ -1,11 +1,7 @@
 'use strict';
-// pwifi in-cab viewer. Live video: WebRTC (WHEP) from MediaMTX on :8889, with
-// fallbacks to an H.264 copy (camN_h264, if the Pi publishes one) and to native
-// HLS (Safari). Status/settings/recordings come from pwifi_web.py on this origin.
+// pwifi single-origin viewer. Live video: HEVC MSE over WebSocket (/ws/camN) with
+// automatic fallback to on-demand H.264 MSE (/ws/camN_h264) and native HLS (/hls/camN/index.m3u8).
 
-const HOST = location.hostname;
-const whepUrl = (cam) => `http://${HOST}:8889/${cam}/whep`;
-const hlsUrl = (cam) => `http://${HOST}:8888/${cam}/index.m3u8`;
 const $ = (s, el = document) => el.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
   const e = document.createElement(tag);
@@ -23,62 +19,91 @@ const ui = {
   inset: localStorage.getItem('inset') || null,
 };
 const cams = new Map();          // name -> {status, player}
+let lastRadio = null;
 const save = () => { for (const k of ['layout', 'main', 'inset']) if (ui[k]) localStorage.setItem(k, ui[k]); };
 
-// ---------------------------------------------------------------- player
-function waitIce(pc, ms) {
-  return new Promise((res) => {
-    if (pc.iceGatheringState === 'complete') return res();
-    const t = setTimeout(res, ms);
-    pc.addEventListener('icegatheringstatechange', () => {
-      if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); }
-    });
-  });
+function mseClass() {
+  return window.ManagedMediaSource || window.MediaSource || null;
 }
 
+function wsUrl(path) {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}${path}`;
+}
+
+// ---------------------------------------------------------------- player
 class Player {
   constructor(name) {
     this.name = name;
     this.video = h('video', { muted: true, autoplay: true, playsinline: true });
     this.video.muted = true;
+    this.video.disableRemotePlayback = true;
     this.label = h('div', { class: 'label' }, name);
     this.msg = h('div', { class: 'msg' }, 'Connecting...');
     this.guides = guidesSvg();
-    this.pipBtn = h('button', { title: 'Pop out (picture in picture)', onclick: (e) => { e.stopPropagation(); this.popOut(); } }, 'Pop out');
+    this.pipBtn = h('button', {
+      title: 'Pop out (picture in picture)',
+      onclick: (e) => { e.stopPropagation(); this.popOut(); }
+    }, 'Pop out');
     const tools = h('div', { class: 'tools' }, this.pipBtn);
     if (!document.pictureInPictureEnabled && !this.video.webkitSupportsPresentationMode) this.pipBtn.hidden = true;
     this.el = h('div', { class: 'tile', 'data-cam': name, onclick: () => onTileClick(name) },
       this.video, this.guides, this.label, this.msg, tools);
     this.lastFrame = Date.now();
     this.attempt = 0;
-    const tick = () => { this.lastFrame = Date.now(); this.gotFrame = true; this.msg.hidden = true; this.video.requestVideoFrameCallback?.(tick); };
+    const tick = () => {
+      this.lastFrame = Date.now();
+      this.gotFrame = true;
+      this.msg.hidden = true;
+      this.video.requestVideoFrameCallback?.(tick);
+    };
     if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback(tick);
-    else this.video.addEventListener('timeupdate', () => { this.lastFrame = Date.now(); this.gotFrame = true; this.msg.hidden = true; });
+    else this.video.addEventListener('timeupdate', () => {
+      this.lastFrame = Date.now();
+      this.gotFrame = true;
+      this.msg.hidden = true;
+    });
     this.start();
     this.watch = setInterval(() => this.watchdog(), 2000);
   }
 
   setMsg(t) { this.msg.textContent = t; this.msg.hidden = false; }
 
+  sources() {
+    const MS = mseClass();
+    const out = [];
+    if (MS) {
+      const codec = cams.get(this.name)?.status?.codec || 'hvc1.1.6.L93.B0';
+      if (MS.isTypeSupported(`video/mp4; codecs="${codec}"`) || MS.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"')) {
+        out.push(['ws', `/ws/${this.name}`]);
+      }
+      if (MS.isTypeSupported('video/mp4; codecs="avc1.42E01F"')) {
+        out.push(['ws', `/ws/${this.name}_h264`]);
+      }
+    }
+    if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
+      out.push(['hls', `/hls/${this.name}/index.m3u8`]);
+    }
+    if (!out.length && MS) out.push(['ws', `/ws/${this.name}_h264`]);
+    return out;
+  }
+
   async start() {
     this.stop();
-    const sources = [
-      ['webrtc', this.name],
-      ['webrtc', this.name + '_h264'],
-    ];
-    // last resort: HLS (1-2 s more delay). Safari plays it natively; other browsers
-    // get MediaMTX's own HLS player page (hls.js + MSE) in an iframe.
-    sources.push([this.video.canPlayType('application/vnd.apple.mpegurl') ? 'hls' : 'hls-page', this.name]);
-    const [kind, path] = sources[this.attempt % sources.length];
+    const list = this.sources();
+    if (!list.length) {
+      this.setMsg('Browser does not support MSE or HLS playback');
+      return;
+    }
+    const [kind, path] = list[this.attempt % list.length];
     this.kind = kind;
     this.started = Date.now();
     this.lastFrame = Date.now();
     this.gotFrame = false;
-    this.showFrame(kind === 'hls-page' ? path : null);
+    this.setMsg('Connecting...');
     try {
-      if (kind === 'webrtc') await this.webrtc(path);
-      else if (kind === 'hls') { this.video.srcObject = null; this.video.src = hlsUrl(path); await this.video.play().catch(() => {}); }
-      else this.lastFrame = Date.now() + 3600e3;   // iframe: no frame callbacks, trust it
+      if (kind === 'ws') this.startWsMse(path);
+      else this.startHls(path);
     } catch (e) {
       this.setMsg(`${this.name}: ${e.message}`);
       this.attempt++;
@@ -86,62 +111,143 @@ class Player {
     }
   }
 
-  async webrtc(path) {
-    const pc = new RTCPeerConnection();
-    this.pc = pc;
-    pc.addTransceiver('video', { direction: 'recvonly' });
-    pc.ontrack = (ev) => {
-      this.video.srcObject = ev.streams[0] || new MediaStream([ev.track]);
-      this.video.play().catch(() => {});
-    };
-    pc.onconnectionstatechange = () => {
-      if (['failed', 'closed'].includes(pc.connectionState) && this.pc === pc) {
-        this.setMsg('Reconnecting...');
-        this.retry = setTimeout(() => this.start(), 1000);
-      }
-    };
-    await pc.setLocalDescription(await pc.createOffer());
-    await waitIce(pc, 1500);
-    const url = whepUrl(path);
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: pc.localDescription.sdp });
-    if (r.status === 404) throw new Error('not streaming yet');
-    if (!r.ok) {
-      const t = await r.text().catch(() => '');
-      throw new Error(/codec/i.test(t) ? 'this browser cannot play H.265 over WebRTC' : `WebRTC error ${r.status}`);
-    }
-    const loc = r.headers.get('Location');
-    this.session = loc ? new URL(loc, url).href : null;
-    await pc.setRemoteDescription({ type: 'answer', sdp: await r.text() });
+  startHls(path) {
+    this.video.src = path;
+    this.video.play().catch(() => {});
   }
 
-  showFrame(path) {
-    if (!path) {
-      if (this.frame) { this.frame.remove(); this.frame = null; }
-      this.video.hidden = false;
-      return;
-    }
-    this.video.hidden = true;
-    this.msg.hidden = true;
-    this.frame = h('iframe', { src: `http://${HOST}:8888/${path}/?controls=false&muted=true&autoplay=true`,
-      allow: 'autoplay; fullscreen; picture-in-picture', style: 'border:0;width:100%;height:100%;display:block' });
-    this.el.prepend(this.frame);
+  startWsMse(path) {
+    const MS = mseClass();
+    const ms = new MS();
+    this.ms = ms;
+    const objUrl = URL.createObjectURL(ms);
+    this.objUrl = objUrl;
+    this.video.src = objUrl;
+
+    let sb = null;
+    const queue = [];
+    let pendingCodec = null;
+    let closed = false;
+
+    const pump = () => {
+      if (closed || !sb || sb.updating || ms.readyState !== 'open') return;
+      if (queue.length > 0) {
+        const chunk = queue.shift();
+        try {
+          sb.appendBuffer(chunk);
+        } catch (e) {
+          if (e.name === 'QuotaExceededError' && this.video.buffered.length > 0) {
+            queue.unshift(chunk);
+            const start = this.video.buffered.start(0);
+            const end = this.video.buffered.end(this.video.buffered.length - 1);
+            if (end - start > 2) {
+              try { sb.remove(start, end - 1); } catch (_) { /* ignore */ }
+            }
+          } else {
+            this.failSource('decode error');
+          }
+        }
+        return;
+      }
+      // Trim old buffer when idle to keep RAM flat on long drives
+      if (this.video.buffered.length > 0) {
+        const start = this.video.buffered.start(0);
+        const end = this.video.buffered.end(this.video.buffered.length - 1);
+        if (end - start > 16) {
+          try { sb.remove(start, end - 5); } catch (_) { /* ignore */ }
+        }
+      }
+    };
+
+    const initSourceBuffer = () => {
+      if (closed || sb || !pendingCodec || ms.readyState !== 'open') return;
+      const mime = `video/mp4; codecs="${pendingCodec}"`;
+      if (!MS.isTypeSupported(mime)) {
+        this.failSource(`unsupported codec ${pendingCodec}`);
+        return;
+      }
+      try {
+        sb = ms.addSourceBuffer(mime);
+        sb.mode = 'segments';
+      } catch (e) {
+        this.failSource(e.message);
+        return;
+      }
+      sb.addEventListener('updateend', () => {
+        if (closed) return;
+        if (this.video.buffered.length > 0) {
+          const bStart = this.video.buffered.start(0);
+          const bEnd = this.video.buffered.end(this.video.buffered.length - 1);
+          const lag = bEnd - this.video.currentTime;
+          if (!this.gotFrame || this.video.currentTime < bStart || lag > 0.9) {
+            this.video.currentTime = Math.max(bStart, bEnd - 0.1);
+          }
+          if (this.video.paused) this.video.play().catch(() => {});
+        }
+        pump();
+      });
+      pump();
+    };
+
+    ms.addEventListener('sourceopen', initSourceBuffer);
+
+    const ws = new WebSocket(wsUrl(path));
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    this.cleanupWs = () => { closed = true; };
+
+    ws.onmessage = (ev) => {
+      if (closed || this.ws !== ws) return;
+      if (typeof ev.data === 'string') {
+        try {
+          const meta = JSON.parse(ev.data);
+          if (meta.codec) {
+            pendingCodec = meta.codec;
+            initSourceBuffer();
+          }
+        } catch (_) { /* ignore */ }
+        return;
+      }
+      if (queue.length > 120) queue.splice(0, queue.length - 30);
+      queue.push(ev.data);
+      pump();
+    };
+
+    ws.onerror = () => {
+      if (this.ws === ws) this.failSource('stream error');
+    };
+
+    ws.onclose = () => {
+      if (this.ws === ws && !closed) {
+        this.setMsg('Reconnecting...');
+        this.retry = setTimeout(() => this.start(), 1200);
+      }
+    };
+  }
+
+  failSource(reason) {
+    this.setMsg(`${this.name}: ${reason}`);
+    if (!this.gotFrame) this.attempt++;
+    this.stop();
+    this.retry = setTimeout(() => this.start(), 1200);
   }
 
   stop() {
     clearTimeout(this.retry);
-    this.showFrame(null);
-    if (this.pc) { const pc = this.pc; this.pc = null; pc.close(); }
-    if (this.session) { fetch(this.session, { method: 'DELETE' }).catch(() => {}); this.session = null; }
+    if (this.cleanupWs) { this.cleanupWs(); this.cleanupWs = null; }
+    if (this.ws) { const w = this.ws; this.ws = null; try { w.close(); } catch (_) {} }
+    if (this.objUrl) { URL.revokeObjectURL(this.objUrl); this.objUrl = null; }
+    this.ms = null;
+    this.video.removeAttribute('src');
+    this.video.load();
   }
 
   watchdog() {
     const st = cams.get(this.name)?.status;
     const idle = Date.now() - this.lastFrame;
     if (st && !st.streaming) { this.setMsg('Camera is not sending video'); return; }
-    // the camera sends a full picture every ~15 s, so allow time for the first one
-    const limit = Date.now() - this.started < 20000 ? 20000 : 6000;
+    const limit = Date.now() - this.started < 12000 ? 12000 : 5000;
     if (idle > limit) {
-      // nothing at all from this source since it started: try the next one
       if (!this.gotFrame) this.attempt++;
       this.setMsg('No picture, reconnecting...');
       this.start();
@@ -238,8 +344,18 @@ for (const b of document.querySelectorAll('[data-layout]')) {
 async function poll() {
   try {
     const st = await (await fetch('/api/status', { cache: 'no-store' })).json();
-    $('#empty-detail').textContent = Object.entries(st.interfaces || {})
-      .map(([k, v]) => `${k}: ${v} frames heard`).join(' · ') || 'Receiver not running.';
+    lastRadio = st.radio || null;
+    if (lastRadio) {
+      const parts = [];
+      if (lastRadio.name) parts.push(`${lastRadio.name}: ${lastRadio.packets} frames heard`);
+      if (lastRadio.rssi_dbm != null) parts.push(`${lastRadio.rssi_dbm} dBm`);
+      if (lastRadio.emulator) parts.push(`emulator: ${lastRadio.emulator.phase}`);
+      if (lastRadio.error) parts.push(lastRadio.error);
+      $('#empty-detail').textContent = parts.join(' · ') || 'Waiting for MT7601U adapter...';
+    } else {
+      $('#empty-detail').textContent = Object.entries(st.interfaces || {})
+        .map(([k, v]) => `${k}: ${v} frames heard`).join(' · ') || 'Receiver not running.';
+    }
     for (const c of st.cameras || []) {
       let e = cams.get(c.name);
       if (!e) {
@@ -281,6 +397,7 @@ document.addEventListener('fullscreenchange', () => {
 
 // ---------------------------------------------------------------- recordings
 const fmtDur = (s) => { s = Math.round(s); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, '0')}`; };
+const fmtMB = (b) => `${(b / 1048576).toFixed(1)} MB`;
 $('#btn-rec').addEventListener('click', () => {
   const sel = $('#rec-cam');
   sel.replaceChildren(...online().map((n) => h('option', { value: n }, cams.get(n).status.label || n)));
@@ -298,14 +415,14 @@ async function loadRecs() {
   list.replaceChildren(h('li', {}, h('span', {}, 'Loading...')));
   if (!cam) { list.replaceChildren(h('li', {}, h('span', {}, 'No cameras.'))); return; }
   let recs = [];
-  try { recs = await (await fetch('/api/recordings?cam=' + cam)).json(); } catch (e) { /* empty */ }
+  try { recs = await (await fetch('/api/recordings?cam=' + encodeURIComponent(cam))).json(); } catch (e) { /* empty */ }
   if (!Array.isArray(recs) || !recs.length) { list.replaceChildren(h('li', {}, h('span', {}, 'No recordings yet.'))); return; }
   recs.reverse();
   list.replaceChildren(...recs.map((r) => {
     const start = new Date(r.start);
-    const q = `cam=${cam}&start=${encodeURIComponent(r.start)}&duration=${Math.ceil(r.duration)}`;
+    const q = `cam=${encodeURIComponent(cam)}&file=${encodeURIComponent(r.file)}`;
     return h('li', {},
-      h('span', {}, `${start.toLocaleString()} · ${fmtDur(r.duration)}`),
+      h('span', {}, `${start.toLocaleString()} · ${fmtDur(r.duration)} · ${fmtMB(r.size)}`),
       h('button', { onclick: () => { const v = $('#rec-video'); v.hidden = false; v.src = '/api/recording?' + q; v.play().catch(() => {}); } }, 'Play'),
       h('a', { href: '/api/recording?' + q + '&download=1' }, 'Download'));
   }));
@@ -318,14 +435,29 @@ $('#btn-settings').addEventListener('click', () => {
   if (!names.length) body.replaceChildren(h('p', {}, 'No cameras yet.'));
   else body.replaceChildren(...names.map((n) => {
     const st = cams.get(n).status;
-    const post = (patch) => fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cam: n, ...patch }) }).then(poll);
+    const post = (patch) => fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cam: n, ...patch })
+    }).then(poll);
     return h('div', { class: 'set-cam' },
       h('h3', {}, n),
-      h('label', {}, 'Name', h('input', { type: 'text', value: st.label || '', placeholder: 'e.g. Rear, Hitch, Trailer left',
-        onchange: (e) => post({ label: e.target.value }) })),
-      h('label', {}, h('input', { type: 'checkbox', checked: !!st.mirror, onchange: (e) => post({ mirror: e.target.checked }) }), 'Mirror image (like a rear-view mirror)'),
-      h('label', {}, h('input', { type: 'checkbox', checked: !!st.guides, onchange: (e) => post({ guides: e.target.checked }) }), 'Show parking guide lines'),
+      h('label', {}, 'Name', h('input', {
+        type: 'text',
+        value: st.label || '',
+        placeholder: 'e.g. Rear, Hitch, Trailer left',
+        onchange: (e) => post({ label: e.target.value })
+      })),
+      h('label', {}, h('input', {
+        type: 'checkbox',
+        checked: !!st.mirror,
+        onchange: (e) => post({ mirror: e.target.checked })
+      }), 'Mirror image (like a rear-view mirror)'),
+      h('label', {}, h('input', {
+        type: 'checkbox',
+        checked: !!st.guides,
+        onchange: (e) => post({ guides: e.target.checked })
+      }), 'Show parking guide lines'),
       h('div', { class: 'stats', 'data-stats': n }));
   }));
   renderStats();
@@ -336,8 +468,10 @@ function renderStats() {
   for (const el of document.querySelectorAll('[data-stats]')) {
     const st = cams.get(el.dataset.stats)?.status;
     if (!st) continue;
-    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online, no video' : 'offline'} · ` +
-      `${st.frames} frames sent · ${st.units_lost} units lost · ${st.incomplete} damaged frames · ${st.idr} key frames`;
+    const rssi = lastRadio?.rssi_dbm != null ? ` · ${lastRadio.rssi_dbm} dBm` : '';
+    const rate = st.streaming ? ` · ${st.fps} fps (${st.kbps} kbps)` : '';
+    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online, no video' : 'offline'}${rate}${rssi} · ` +
+      `${st.frames} frames · ${st.units_lost} units lost · ${st.incomplete} damaged · ${st.idr} key frames`;
   }
 }
 

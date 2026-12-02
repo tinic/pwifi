@@ -7,3 +7,4 @@
 *.bin
 *.BIN
 __pycache__/
+target/

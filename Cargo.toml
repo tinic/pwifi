@@ -1,0 +1,23 @@
+[package]
+name = "pwifi"
+version = "0.2.0"
+edition = "2021"
+description = "Single-binary receiver, monitor emulator, recorder, RTSP and web server for VEKOOTO VK7Pro / Mars pWiFi cameras (MT7601U)"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "fs", "signal"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
