@@ -224,7 +224,7 @@ async fn handle_http(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                &[("Cache-Control", "no-cache")],
+                &[("Cache-Control", "no-store")],
                 STATIC_INDEX,
             )
             .await
@@ -234,7 +234,7 @@ async fn handle_http(
                 &mut stream,
                 "200 OK",
                 "application/javascript; charset=utf-8",
-                &[("Cache-Control", "no-cache")],
+                &[("Cache-Control", "no-store")],
                 STATIC_APP_JS,
             )
             .await
@@ -244,7 +244,7 @@ async fn handle_http(
                 &mut stream,
                 "200 OK",
                 "text/css; charset=utf-8",
-                &[("Cache-Control", "no-cache")],
+                &[("Cache-Control", "no-store")],
                 STATIC_STYLE_CSS,
             )
             .await
@@ -561,19 +561,25 @@ async fn handle_ws_hevc(
     if let Some(init) = init_opt {
         ws_send(&mut stream, 0x02, &init).await?;
         sent_init = true;
-        for lf in &gop {
-            let bpts = *base_pts_90k.get_or_insert(lf.pts_90k);
-            let rel = lf.pts_90k.saturating_sub(bpts);
-            let frag = build_frame_fragment(
-                out_seq,
-                rel,
-                lf.duration_90k,
-                lf.frame.is_idr,
-                &lf.frame.nalus,
-            );
-            out_seq = out_seq.wrapping_add(1).max(1);
-            last_sent_seq = lf.seq;
-            ws_send(&mut stream, 0x02, &frag).await?;
+        if !gop.is_empty() {
+            let mut gop_blob = Vec::with_capacity(gop.len() * 4096);
+            for lf in &gop {
+                let bpts = *base_pts_90k.get_or_insert(lf.pts_90k);
+                let rel = lf.pts_90k.saturating_sub(bpts);
+                let frag = build_frame_fragment(
+                    out_seq,
+                    rel,
+                    lf.duration_90k,
+                    lf.frame.is_idr,
+                    &lf.frame.nalus,
+                );
+                out_seq = out_seq.wrapping_add(1).max(1);
+                last_sent_seq = lf.seq;
+                gop_blob.extend_from_slice(&frag);
+            }
+            if !gop_blob.is_empty() {
+                ws_send(&mut stream, 0x02, &gop_blob).await?;
+            }
         }
     }
 

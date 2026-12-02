@@ -132,7 +132,21 @@ class Player {
     const pump = () => {
       if (closed || !sb || sb.updating || ms.readyState !== 'open') return;
       if (queue.length > 0) {
-        const chunk = queue.shift();
+        let chunk;
+        if (queue.length === 1) {
+          chunk = queue.shift();
+        } else {
+          let total = 0;
+          for (const b of queue) total += b.byteLength;
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const b of queue) {
+            merged.set(new Uint8Array(b), off);
+            off += b.byteLength;
+          }
+          queue.length = 0;
+          chunk = merged.buffer;
+        }
         try {
           sb.appendBuffer(chunk);
         } catch (e) {
@@ -161,8 +175,11 @@ class Player {
 
     const initSourceBuffer = () => {
       if (closed || sb || !pendingCodec || ms.readyState !== 'open') return;
-      const mime = `video/mp4; codecs="${pendingCodec}"`;
-      if (!MS.isTypeSupported(mime)) {
+      const candidates = pendingCodec.startsWith('hvc1.')
+        ? [pendingCodec, 'hvc1.1.6.L93.B0', 'hev1.1.6.L93.B0']
+        : [pendingCodec];
+      const mime = candidates.map((c) => `video/mp4; codecs="${c}"`).find((m) => MS.isTypeSupported(m));
+      if (!mime) {
         this.failSource(`unsupported codec ${pendingCodec}`);
         return;
       }
@@ -208,7 +225,6 @@ class Player {
         } catch (_) { /* ignore */ }
         return;
       }
-      if (queue.length > 120) queue.splice(0, queue.length - 30);
       queue.push(ev.data);
       pump();
     };
