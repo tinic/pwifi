@@ -106,18 +106,18 @@ class Player {
     this.lastFrame = Date.now();
     this.attempt = 0;
 
-    const tick = () => {
+    const markLive = () => {
       this.lastFrame = Date.now();
       this.gotFrame = true;
       this.msg.hidden = true;
+    };
+    const tick = () => {
+      markLive();
       this.video.requestVideoFrameCallback?.(tick);
     };
     if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback(tick);
-    else this.video.addEventListener('timeupdate', () => {
-      this.lastFrame = Date.now();
-      this.gotFrame = true;
-      this.msg.hidden = true;
-    });
+    this.video.addEventListener('playing', markLive);
+    this.video.addEventListener('timeupdate', markLive);
 
     this.start();
     this.watch = setInterval(() => this.watchdog(), 2000);
