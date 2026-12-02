@@ -407,27 +407,34 @@ def derive_templates(linked, rate=None):
     out = {'linked': (bytes(linked), rate)}
     for state, link_state in (('search', 0), ('heard', 1)):
         g = bytearray(linked)
+        # Measured: a real search frame differs from a linked one only here.
+        # +6..+7, +16 and the whole +40..+47 block are identical in both, so
+        # patching them (as an earlier version did) makes the frame wrong.
         g[2:4] = struct.pack('<H', 0x013a)
-        struct.pack_into('<H', g, 24 + 10, 4984)
         g[24 + 5] = 0
-        struct.pack_into('<H', g, 24 + 6, 0x0000)
-        struct.pack_into('<H', g, 24 + 8, 0x0000)
-        struct.pack_into('<H', g, 24 + 16, 0x0555)
+        g[24 + 9] = 0                       # the u16 at +8 goes 0x0010 -> 0x0000
+        struct.pack_into('<H', g, 24 + 10, 4984)
         g[24 + 28] = link_state
         g[24 + 30] = 0x0d
-        g[24 + 40:24 + 48] = bytes.fromhex('ff0000ff00800000')
         out[state] = (bytes(g), rate)
 
     # The power-on sweep: 14 copies with the descending reply-window countdowns.
-    countdowns = (4984, 5072, 4625, 4360, 3913, 3648, 3201, 2936,
-                  2489, 2224, 1777, 1512, 1065, 800)
+    # Unlike a slot poll, a discovery frame zeroes +6..+9, uses 0x0555 at +16 and
+    # a zeroed +40..+47 block (measured on the broadcast frames).
+    countdowns = SEARCH_COUNTDOWNS
     disc = []
     for i, cd in enumerate(countdowns):
-        g = bytearray(out['search'][0])
+        g = bytearray(linked)
+        g[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
         g[4:10] = b'\x01\x00\x00\x00\x00\x00'
         g[10:16] = bytes([0x00, 0xa0, 0, 0, 0, 0])
-        g[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
+        g[24 + 5] = 0
+        g[24 + 6:24 + 10] = b'\x00\x00\x00\x00'
         struct.pack_into('<H', g, 24 + 10, cd)
+        struct.pack_into('<H', g, 24 + 16, 0x0555)
+        g[24 + 28] = 0
+        g[24 + 30] = 0x0d
+        g[24 + 40:24 + 48] = bytes.fromhex('ff0000ff00800000')
         disc.append((bytes(g), rate))
     out['discovery'] = disc
     return out

@@ -189,7 +189,7 @@ Management subtype 11 (`b0 00`), 148 bytes including the 24-byte header:
 | 16 | addr3 `MR6612` |
 | 22 | sequence control, always `00 00` |
 
-Body, 124 bytes, offsets counted from byte 24. The `searching` column applies before a camera answers, the `linked` column once it is linked:
+Body, 124 bytes, offsets counted from byte 24. The `searching` column applies before a camera answers, the `linked` column once it is linked. Measured against real frames, a *slot* poll differs between the two states in only five places: `+5`, `+9` (the high byte of the u16 at +8), the reply-window countdown, `+28` and `+30`. Everything else, including `+6..+7`, `+16` and the whole `+40..+47` block, is identical. The *broadcast* discovery frames are different: they zero `+6..+9` and the acknowledgement block, and use `0x0555` at `+16`.
 
 | Offset | Meaning | searching | linked |
 |---|---|---|---|

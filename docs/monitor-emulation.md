@@ -59,9 +59,14 @@ are enough — 212 bytes of pcap).
 
 Measured: the camera answered, walked `01 00` → `03 01` → `03 03` and started sending video. But
 video did not sustain: the camera then cycled units 0–73 about 63 times each while the
-acknowledgement pointer climbed to 195 and stopped. The working runs all began by replaying a
-*complete recorded session*, including the acknowledgements the camera saw while it was linking, so
-the derived-session path is close but not there yet.
+acknowledgement pointer climbed to 195 and stopped. Getting the derived frames right took a
+correction: a slot poll differs from a linked one in only five bytes, and discovery frames differ
+from both (see [protocol.md](protocol.md#the-frame)); an earlier version patched fields that are
+actually identical, which made the derived frames subtly wrong. Even with the frames now matching
+the measurements byte for byte, the one-frame path still does not sustain video, while every run
+that began by replaying a *complete recorded session* does. So the difference is not in the frame
+contents an emulator derives, but in something the camera latches while a real session is being
+replayed — the next thing to isolate.
 
 ## What we learned about the link
 
