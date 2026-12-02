@@ -180,15 +180,17 @@ def cmd_listen(a):
 
 
 # --------------------------------------------------------------------- replay
-def sack_bytes(rx_state, ack):
+def sack_bytes(rx_state, cursor):
     """The 288-bit selective-ack bitmap, aligned to the cumulative ack.
 
     The camera's transmit scheduler walks units from the cumulative ack up to its
     head and skips the ones whose bit is set here, so a hole the receiver cannot
-    fill gets skipped instead of stalling the whole window. Bit 0 is unit
-    floor(ack/8)*8, which is what the firmware expects.
+    fill gets skipped instead of stalling the whole window. `cursor` is the unit
+    word the monitor puts in +44 (the first hole), and bit 0 is unit
+    floor(cursor/8)*8 — getting that base wrong makes the camera skip units the
+    receiver never had, which shows up as permanent loss.
     """
-    base = ack & ~7
+    base = cursor & ~7
     out = bytearray(36)
     for k in range(288):
         u = (base + k) & rx_state.MASK
@@ -222,7 +224,7 @@ def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None
         struct.pack_into('<H', f, 24 + 44, 0x8000 | ((ack + 1) & 0x7ff))
         struct.pack_into('<H', f, 24 + 46, ack)
         if rx_state is not None:
-            f[24 + 48:24 + 84] = sack_bytes(rx_state, ack)
+            f[24 + 48:24 + 84] = sack_bytes(rx_state, (ack + 1) & 0x7ff)
     return bytes(f)
 
 

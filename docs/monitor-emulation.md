@@ -445,6 +445,14 @@ capture typically loses enough units that only some frames reassemble, which is 
 described in [protocol.md](protocol.md#what-a-listener-loses-measured). Merging a second dongle is
 the lever there, but the emulator no longer *requires* one.
 
+The loss is the whole remaining problem, and it is measurable: on a 45 s run where the emulator
+itself sustained the stream (ack wrapping 1691 → 197 → 652), the capture taken on the same radio
+still lost **1939 units (~7%)**, and at 7% a 395-unit key frame survives with probability
+0.93^395 ≈ 0. That is why the receiver reports `frames: 0, idr: 0` while the link is plainly
+healthy. Nothing about the camera or the acknowledgement needs to change for that — it needs a
+better reception path (a second dongle merged, a better antenna, a shorter distance), or the
+partial-key-frame work already on the roadmap.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
