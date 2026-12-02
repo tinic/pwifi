@@ -458,6 +458,20 @@ current throttle flags zero, and over one 30 s run the interface took 10,797 pac
 **23 (0.2%)**. The emulator's own CPU time is negligible. So the loss that matters is on the radio,
 not in the host.
 
+The decisive test was to run `tcpdump` and `pwifi_rx` on the **same dongle at the same time** and
+compare. If the plain capture had complete key frames that the receiver missed, the loss would be
+host-side; it did not:
+
+| same 40 s, same dongle | key frames | frames | units lost |
+|---|---|---|---|
+| `tcpdump` (offline extract) | 1 | 70 written | 1149 |
+| `pwifi_rx` (live) | 1 | 67 | 1203 |
+
+The two agree, so the receiver is not leaving anything on the table that a capture would have
+caught. The few percent lost is over-the-air loss, and it is fatal only because key frames are
+~395 units long. A single radio also spends about 5% of its time transmitting and therefore deaf,
+which is the same order as the loss measured.
+
 The most likely mechanism is that a **single radio is deaf while it transmits**. The poll cycle
 occupies roughly 5% of the time (two 148-byte copies plus a CTS every 7.5 ms), which lines up with
 the 7% of units lost — and that is fatal specifically because key frames are ~395 units long. With
