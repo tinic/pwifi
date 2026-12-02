@@ -15,6 +15,23 @@ use tokio::time::{timeout, Duration};
 
 const MAX_RTP_PAYLOAD: usize = 1380;
 
+const RTP_HDR_LEN: usize = 12;
+/// RTP version 2, no padding, no extension, no CSRCs.
+const RTP_V2: u8 = 0x80;
+const RTP_MARKER: u8 = 0x80;
+/// Dynamic payload type announced for H.265 in the SDP.
+const RTP_PT_H265: u8 = 96;
+const RTP_SSRC: u32 = 0x7077_6966; // "pwif"
+
+/// RFC 7798 fragmentation unit: NAL type 49, a 3-byte prefix, start/end bits.
+const FU_NAL_TYPE: u8 = 49;
+const FU_PREFIX_LEN: usize = 3;
+const FU_START: u8 = 0x80;
+const FU_END: u8 = 0x40;
+/// Bits of the 2-byte HEVC NAL header kept in the FU's payload header:
+/// forbidden_zero_bit and the top bit of nuh_layer_id.
+const NAL_HDR_KEEP: u8 = 0x81;
+
 pub async fn serve_rtsp(state: Arc<AppState>, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     eprintln!("pwifi: RTSP server listening on :{}", port);
@@ -261,7 +278,7 @@ async fn handle_client(state: Arc<AppState>, mut stream: TcpStream) -> std::io::
             };
             let (_init, gop, mut rx) = hub.subscribe_with_gop();
             let mut seq: u16 = 1;
-            let ssrc: u32 = 0x7077_6966; // "pwif"
+            let ssrc: u32 = RTP_SSRC;
             let mut last_sent_seq: u32 = 0;
 
             // Replay cached GOP immediately for instant playback
@@ -343,16 +360,15 @@ async fn send_hevc_frame_rtp(
             append_rtp_interleaved(&mut out, channel, is_last_nalu, *seq, ts, ssrc, nalu, None);
             *seq = seq.wrapping_add(1);
         } else if nalu.len() > 2 {
-            // RFC 7798 Fragmentation Unit (FU, type 49)
             let nal_type = (nalu[0] >> 1) & 0x3f;
-            let fu_hdr0 = (nalu[0] & 0x81) | (49 << 1);
+            let fu_hdr0 = (nalu[0] & NAL_HDR_KEEP) | (FU_NAL_TYPE << 1);
             let fu_hdr1 = nalu[1];
             let payload = &nalu[2..];
-            let chunk_size = MAX_RTP_PAYLOAD - 3;
+            let chunk_size = MAX_RTP_PAYLOAD - FU_PREFIX_LEN;
             let total_chunks = (payload.len() + chunk_size - 1) / chunk_size;
             for (ci, chunk) in payload.chunks(chunk_size).enumerate() {
-                let start_bit = if ci == 0 { 0x80 } else { 0 };
-                let end_bit = if ci + 1 == total_chunks { 0x40 } else { 0 };
+                let start_bit = if ci == 0 { FU_START } else { 0 };
+                let end_bit = if ci + 1 == total_chunks { FU_END } else { 0 };
                 let fu_header = [fu_hdr0, fu_hdr1, start_bit | end_bit | nal_type];
                 let marker = is_last_nalu && (ci + 1 == total_chunks);
                 append_rtp_interleaved(
@@ -382,14 +398,15 @@ fn append_rtp_interleaved(
     ts: u32,
     ssrc: u32,
     payload: &[u8],
-    fu_prefix: Option<[u8; 3]>,
+    fu_prefix: Option<[u8; FU_PREFIX_LEN]>,
 ) {
-    let rtp_len = 12 + fu_prefix.map_or(0, |_| 3) + payload.len();
+    let rtp_len = RTP_HDR_LEN + fu_prefix.map_or(0, |_| FU_PREFIX_LEN) + payload.len();
     out.push(b'$');
     out.push(channel);
     out.extend_from_slice(&(rtp_len as u16).to_be_bytes());
-    out.push(0x80); // V=2
-    out.push(if marker { 0x80 | 96 } else { 96 });
+    out.push(RTP_V2);
+    let marker_bit = if marker { RTP_MARKER } else { 0 };
+    out.push(marker_bit | RTP_PT_H265);
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&ts.to_be_bytes());
     out.extend_from_slice(&ssrc.to_be_bytes());

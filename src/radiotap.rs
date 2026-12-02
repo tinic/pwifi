@@ -2,10 +2,39 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
+use crate::proto::{get_u32, DOT11_HDR_LEN};
+
+// Radiotap "present" bits (https://www.radiotap.org/fields/defined).
+pub const RADIOTAP_TSFT: u32 = 1 << 0;
 pub const RADIOTAP_FLAGS: u32 = 1 << 1;
 pub const RADIOTAP_RATE: u32 = 1 << 2;
+pub const RADIOTAP_CHANNEL: u32 = 1 << 3;
+pub const RADIOTAP_FHSS: u32 = 1 << 4;
+pub const RADIOTAP_DBM_ANTSIGNAL: u32 = 1 << 5;
 pub const RADIOTAP_TX_FLAGS: u32 = 1 << 15;
+/// Another `present` word follows.
+pub const RADIOTAP_EXT: u32 = 1 << 31;
+
+/// Radiotap header: version, pad, u16 length, u32 present.
+const RADIOTAP_MIN_LEN: usize = 8;
+
+// Radiotap "flags" field bits.
+/// The frame ends in its 4-byte FCS.
+pub const FLAG_FCS_AT_END: u8 = 0x10;
+/// The driver saw a bad FCS.
+pub const FLAG_BAD_FCS: u8 = 0x40;
+
 pub const TX_FLAG_NOACK: u16 = 0x0008;
+
+const FCS_LEN: usize = 4;
+
+// pcap file format.
+const PCAP_MAGIC_US: u32 = 0xa1b2_c3d4;
+const PCAP_MAGIC_NS: u32 = 0xa1b2_3c4d;
+const PCAP_GLOBAL_HDR_LEN: usize = 24;
+const PCAP_RECORD_HDR_LEN: usize = 16;
+const LINKTYPE_IEEE802_11_RADIOTAP: u32 = 127;
+const PCAP_MAX_RECORD: usize = 65_536;
 
 pub const RATE_CCK: u8 = 11; // 5.5 Mb/s
 pub const RATE_OFDM: u8 = 12; // 6 Mb/s
@@ -46,74 +75,69 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 /// Parse a radiotap-encapsulated 802.11 frame. Drops bad-FCS frames and strips
-/// the 4-byte FCS when `flags & 0x10` is set.
+/// the 4-byte FCS when the frame carries one.
 pub fn parse_radiotap(pkt: &[u8]) -> Option<RadiotapInfo<'_>> {
-    if pkt.len() < 8 {
+    if pkt.len() < RADIOTAP_MIN_LEN {
         return None;
     }
     let rtlen = u16::from_le_bytes([pkt[2], pkt[3]]) as usize;
-    if rtlen < 8 || rtlen > pkt.len() {
+    if rtlen < RADIOTAP_MIN_LEN || rtlen > pkt.len() {
         return None;
     }
-    let present = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-    let mut p = 8usize;
+    let present = get_u32(pkt, 4);
+    let mut p = RADIOTAP_MIN_LEN;
     let mut q = present;
-    while (q & 0x8000_0000) != 0 {
+    while (q & RADIOTAP_EXT) != 0 {
         if p + 4 > rtlen {
             return None;
         }
-        q = u32::from_le_bytes([pkt[p], pkt[p + 1], pkt[p + 2], pkt[p + 3]]);
+        q = get_u32(pkt, p);
         p += 4;
     }
     let mut flags = 0u8;
     let mut rate = None;
     let mut dbm = None;
-    if (present & (1 << 0)) != 0 {
+    if (present & RADIOTAP_TSFT) != 0 {
         // TSFT: 8-byte aligned, 8 bytes
         p = ((p + 7) & !7) + 8;
     }
-    if (present & (1 << 1)) != 0 {
+    if (present & RADIOTAP_FLAGS) != 0 {
         if p < rtlen {
             flags = pkt[p];
         }
         p += 1;
     }
-    if (present & (1 << 2)) != 0 {
+    if (present & RADIOTAP_RATE) != 0 {
         if p < rtlen {
             rate = Some(pkt[p]);
         }
         p += 1;
     }
-    if (present & (1 << 3)) != 0 {
+    if (present & RADIOTAP_CHANNEL) != 0 {
         // Channel: 2-byte aligned, 4 bytes
         p = ((p + 1) & !1) + 4;
     }
-    if (present & (1 << 4)) != 0 {
+    if (present & RADIOTAP_FHSS) != 0 {
         // FHSS: 2-byte aligned, 2 bytes
         p = ((p + 1) & !1) + 2;
     }
-    if (present & (1 << 5)) != 0 {
+    if (present & RADIOTAP_DBM_ANTSIGNAL) != 0 {
         if p < rtlen {
             dbm = Some(pkt[p] as i8);
         }
     }
 
-    if (flags & 0x40) != 0 {
-        return None; // driver flagged bad FCS
+    if (flags & FLAG_BAD_FCS) != 0 {
+        return None;
     }
 
     let mut frame = &pkt[rtlen..];
-    if (flags & 0x10) != 0 {
-        if frame.len() < 28 {
+    if (flags & FLAG_FCS_AT_END) != 0 {
+        if frame.len() < DOT11_HDR_LEN + FCS_LEN {
             return None;
         }
-        let body = &frame[..frame.len() - 4];
-        let want = u32::from_le_bytes([
-            frame[frame.len() - 4],
-            frame[frame.len() - 3],
-            frame[frame.len() - 2],
-            frame[frame.len() - 1],
-        ]);
+        let body = &frame[..frame.len() - FCS_LEN];
+        let want = get_u32(frame, frame.len() - FCS_LEN);
         if crc32_ieee(body) != want {
             return None;
         }
@@ -148,7 +172,7 @@ pub fn build_tx_radiotap(rate: Option<u8>, flags: u8) -> Vec<u8> {
     }
     body.extend_from_slice(&TX_FLAG_NOACK.to_le_bytes());
 
-    let total_len = (8 + body.len()) as u16;
+    let total_len = (RADIOTAP_MIN_LEN + body.len()) as u16;
     let mut out = Vec::with_capacity(total_len as usize);
     out.push(0);
     out.push(0);
@@ -170,12 +194,11 @@ pub fn read_pcap_records(path: &str) -> io::Result<Vec<PcapRecord>> {
     } else {
         Box::new(BufReader::new(File::open(Path::new(path))?))
     };
-    let mut gh = [0u8; 24];
+    let mut gh = [0u8; PCAP_GLOBAL_HDR_LEN];
     reader.read_exact(&mut gh)?;
-    let magic = u32::from_le_bytes([gh[0], gh[1], gh[2], gh[3]]);
-    let nano = match magic {
-        0xa1b2_c3d4 => false,
-        0xa1b2_3c4d => true,
+    let nano = match get_u32(&gh, 0) {
+        PCAP_MAGIC_US => false,
+        PCAP_MAGIC_NS => true,
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -183,8 +206,7 @@ pub fn read_pcap_records(path: &str) -> io::Result<Vec<PcapRecord>> {
             ))
         }
     };
-    let linktype = u32::from_le_bytes([gh[20], gh[21], gh[22], gh[23]]);
-    if linktype != 127 {
+    if get_u32(&gh, 20) != LINKTYPE_IEEE802_11_RADIOTAP {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "capture is not radiotap (linktype 127)",
@@ -192,7 +214,7 @@ pub fn read_pcap_records(path: &str) -> io::Result<Vec<PcapRecord>> {
     }
 
     let mut out = Vec::new();
-    let mut rh = [0u8; 16];
+    let mut rh = [0u8; PCAP_RECORD_HDR_LEN];
     let mut pkt = Vec::new();
     loop {
         match reader.read_exact(&mut rh) {
@@ -200,10 +222,10 @@ pub fn read_pcap_records(path: &str) -> io::Result<Vec<PcapRecord>> {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e),
         }
-        let ts = u32::from_le_bytes([rh[0], rh[1], rh[2], rh[3]]) as f64;
-        let tu = u32::from_le_bytes([rh[4], rh[5], rh[6], rh[7]]) as f64;
-        let incl = u32::from_le_bytes([rh[8], rh[9], rh[10], rh[11]]) as usize;
-        if incl > 65536 {
+        let ts = get_u32(&rh, 0) as f64;
+        let tu = get_u32(&rh, 4) as f64;
+        let incl = get_u32(&rh, 8) as usize;
+        if incl > PCAP_MAX_RECORD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "oversized pcap record",

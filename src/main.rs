@@ -1,5 +1,6 @@
 mod emulator;
 mod fmp4;
+mod proto;
 mod radio;
 mod radiotap;
 mod reasm;
@@ -10,7 +11,9 @@ use clap::{Parser, Subcommand};
 use emulator::{
     load_templates_from_pcap, parse_mac, parse_pair_id, synthesize_templates, EmulatorConfig,
 };
-use fmp4::{build_frame_fragment, build_init_segment, strip_start_code, us_to_90k};
+use fmp4::{
+    build_frame_fragment, build_init_segment, frame_duration_90k, strip_start_code, us_to_90k,
+};
 use radio::{
     discover_mt7601u, open_raw_socket, run_radio_loop, setup_monitor_ch14, AppState, RadioConfig,
 };
@@ -307,10 +310,7 @@ fn cmd_extract(pcap: &str, out_path: Option<&str>, hold: f64, as_mp4: bool) -> R
                     init_written = true;
                 }
                 let pts = us_to_90k(f.pts_us);
-                let dur = match last_pts_90k {
-                    Some(prev) if pts > prev && pts - prev < 180_000 => (pts - prev) as u32,
-                    _ => 3000,
-                };
+                let dur = frame_duration_90k(last_pts_90k, pts);
                 last_pts_90k = Some(pts);
                 let frag = build_frame_fragment(seq, pts, dur, f.is_idr, &f.nalus);
                 seq += 1;
@@ -377,22 +377,19 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
             let Some(rt) = parse_radiotap(&buf[..n as usize]) else {
                 continue;
             };
-            if rt.is_tx_echo || rt.frame.len() < 24 {
+            if rt.is_tx_echo {
                 continue;
             }
             let f = rt.frame;
-            let tag = if &f[16..22] == b"BK7231" {
+            let tag = if proto::is_camera(f) {
                 "CAM"
-            } else if &f[16..22] == b"MR6612" {
+            } else if proto::is_monitor(f) {
                 "MON"
             } else {
                 continue;
             };
-            let a1 = format!(
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                f[4], f[5], f[6], f[7], f[8], f[9]
-            );
-            let pair = format!("{:02x}{:02x}{:02x}{:02x}", f[12], f[13], f[14], f[15]);
+            let a1 = proto::addr1_string(f);
+            let pair = proto::pair_id_hex(f);
             let key = format!("{} addr1={} pair={} len={}", tag, a1, pair, f.len());
             let entry = seen.entry(key).or_insert_with(|| (0, Vec::new()));
             entry.0 += 1;
