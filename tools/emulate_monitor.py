@@ -296,6 +296,7 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
     last = time.monotonic()
     last_seen = time.monotonic()
     sent = 0
+    n_hold = 0
     while time.monotonic() < t_end:
         now = time.monotonic()
         dt = now - last
@@ -317,7 +318,10 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
         if cts is not None:
             send(tx, iface, cts, None)
         cnt += 1
-        n = (n + 0x10) & 0xff
+        n_hold += 1
+        if n_hold >= 7:                  # the monitor holds each value ~14 frames
+            n_hold = 0
+            n = (n + 0x10) & 0xff
         wait_until(now + interval)
     print('streamed %d frames in %.0f s to %s, ack ended at %s' % (
         sent, seconds, addr(cam), 'none' if ack is None else ack), flush=True)
@@ -593,6 +597,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     token = 0xfffe0000 if fresh else int.from_bytes(base[24 + 32:24 + 36], 'little')
     n = 0xa0 if fresh else base[10]
     echo = [0 if fresh else base[24 + 41]]
+    n_hold = 0
     rx_state = Received()
     ack = None
     phase = 'search'
@@ -659,7 +664,10 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
             print('%s %-7s sent=%d ack=%s' % (
                 time.strftime('%H:%M:%S'), phase, sent, 'none' if ack is None else ack), flush=True)
         cnt += 1
-        n = (n + 0x10) & 0xff
+        n_hold += 1
+        if n_hold >= 7:                  # the monitor holds each value ~14 frames
+            n_hold = 0
+            n = (n + 0x10) & 0xff
         wait_until(now + period)
 
 

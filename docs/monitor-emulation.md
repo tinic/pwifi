@@ -5,11 +5,14 @@ original screen switched off a listener hears nothing at all (see
 [protocol.md](protocol.md#link-setup-and-keep-alive)). This page records an attempt to stand in for
 the monitor — to send the link-layer frames ourselves so the camera links to the Pi and streams.
 
-Status: **it works.** With the vendor monitor switched off, the emulator brings the camera up, keeps
-it linked, re-links it when it drops, and the video it sends decodes to 1280×720 H.265. It also
-drives a camera that the real receiver (`pi/pwifi_rx.py`, unmodified) is listening to, so cam1 shows
-up streaming in the web app. The tool is [`tools/emulate_monitor.py`](../tools/emulate_monitor.py);
-it is research code and nothing in `pi/` calls it yet.
+Status: **it works, and from a single captured frame.** With the vendor monitor switched off, the
+emulator brings the camera up, keeps it streaming indefinitely, re-links it when it drops, and the
+receiver publishes it. The tool is [`tools/emulate_monitor.py`](../tools/emulate_monitor.py); it is
+research code, wired into the receiver behind `--emulate`.
+
+The three things that had to be right, in the order they were found: the receiver's per-unit bitmap
+and in-order cursor (the acknowledgement), the 288-bit selective-ack bitmap beside it, and the poll's
+source-MAC nibble stepping at the monitor's cadence so the camera re-reads that acknowledgement.
 
 ## What was done
 
@@ -410,9 +413,24 @@ of the body.
 **The fix is to step `addr2[0]`'s high nibble on the emitted polls** (`0x00, 0x10, … 0xf0`, wrapping),
 keeping `addr2[1] = 0xa0` and the pair id unchanged. A fixed-template emulator holds the whole source
 MAC constant, so the block refreshes once at link-up and the ack goes stale — the frozen window.
-Changing the nibble every poll (or every few) makes the camera latch each new ack; the real monitor
-changes it about every 14 frames and sustains video, so the exact cadence is not critical, only that
-it changes.
+
+**The cadence is what makes it work.** The emulator already stepped that byte, but on every poll.
+With the nibble changing every ~7 ms the camera never got a stable block and kept re-sending the same
+window; holding each value for about 14 frames, as the real monitor does, was the difference between
+a frozen stream and a full one. Measured on a 60 s run from the one-frame identity capture:
+
+| | result |
+|---|---|
+| distinct units received | **2048 of 2048** — the whole ring, repeatedly |
+| video active | every second of the run, 2–61 s |
+| rate | ~215 video packets/s median |
+| ack | climbed to 1934, wrapped, and kept going (197 → 637 → 1009) |
+
+So a camera can be brought up and kept streaming indefinitely from a **single captured frame**, with
+no vendor monitor and no recorded session. What limits the picture now is ordinary reception loss:
+that capture was one dongle and the extractor still reports ~1820 units lost, so the video decodes
+only in patches. The receiver merges both dongles already; the emulator does too for its
+acknowledgements, but the capture used for extraction was single-dongle.
 
 ## Running it
 
