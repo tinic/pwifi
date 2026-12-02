@@ -113,6 +113,60 @@ is worth having before going further:
 | `Timeout disconnect: %lld` | the link is dropped on a timer, not only when the monitor disappears |
 | `NO FPS over 10 sec timeout! reboot` | the camera reboots itself if it stops sending video for 10 s |
 
+## What the firmware's receiver does, and why video stalls
+
+The Mars firmware is shared between the camera and the monitor, so the camera dump also contains the
+**receiver** side — the exact acknowledgement and windowing logic an emulator has to imitate. It was
+read from the decompiled application (loaded at its real base `0xA005C000`; the image Ghidra loads at
+`0xA0000000` is the raw boot stub, which decompresses this app to `0xA005C000`). These are offsets
+into the per-link state struct; names are ours.
+
+The receiver keeps a **sliding window over the 2048-unit ring**, not a single counter:
+
+| Field | Meaning |
+|---|---|
+| `+0x8d0` / `+0x8d4` | ring buffer base / end; unit *n* is stored at `base + n*0x200` |
+| `+0xa10` (256 bytes) | a **per-unit received bitmap**, one bit per unit |
+| `+0x98c` | the **in-order consume cursor**: the next unit still to be delivered in order |
+| `+0x990` | the **highest unit received so far** |
+| `+0x994` | the sender's head hint, taken from the packet |
+
+- **Accept a unit** (`FUN_a00b4cc0`, video packets, type `0xa7xx`): unit number = the u16 at packet
+  `+0x14` masked `& 0x7ff`; the payload is copied into `ring + unit*0x200`; the unit's bit is set in
+  the bitmap; `+0x990` is advanced to the unit only if it is within **1024** ahead (`FUN_a00b2574`:
+  `(unit - 0x990) & 0x7ff < 0x401`). Units outside the window are dropped.
+- **Deliver in order** (`FUN_a00b3244`): starting at the consume cursor `+0x98c`, it advances across
+  units **only while their bitmap bit is set**, and **stops at the first hole**. It never skips a
+  missing unit.
+
+The acknowledgement the monitor sends back is this state on the wire: **`+46` = the last unit
+received in order (the top of the contiguous run), `+44` = the next unit expected (the first hole),
+with `0x8000` set.** The camera retransmits from the hole the monitor reports and will not free ring
+space past a unit that has not been consumed in order.
+
+**That is the whole explanation for the sustained-video stall.** A single dropped unit — say unit 73,
+which one dongle simply never heard — leaves a permanent hole in the emulator's bitmap. The in-order
+cursor cannot pass it, so every acknowledgement keeps naming unit 73 as "next expected". The camera
+dutifully retransmits the window around it (units 0–73, over and over) and refuses to advance, while
+the highest-received mark climbs on to ~194 and sticks. The full recorded-session replay "worked"
+only because that capture happened to contain every unit, so there was never a hole to get stuck on.
+It was not a secret the camera latches during linking; it was the absence of a gap.
+
+What this says an emulator must do to stream indefinitely, not just briefly:
+
+- Keep a real **per-unit received bitmap**, merged across **both dongles**, and derive `+44`/`+46`
+  from it exactly as `FUN_a00b3244` does: `+46` = top of the contiguous run from the consume cursor,
+  `+44` = first hole `| 0x8000`. A monotonic "ack pointer" is not enough — the firmware is strictly
+  in-order and stops at the first gap.
+- When a retransmission fills a hole, the cursor advances on its own and the camera moves forward.
+  So **receive reliability is the real lever**: with two dongles merged a hole is usually filled by
+  the retransmission; with one dongle a hole that is missed twice stalls the stream until the next
+  key frame. This is the same loss problem as passive reception (see
+  [protocol.md](protocol.md#what-a-listener-loses-measured)), only now it also gates the camera's
+  forward progress.
+- Respect the window geometry: ring of **2048** units, forward window of **1024**, units stored by
+  `unit & 0x7ff`.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
@@ -158,13 +212,15 @@ and makes the receiver independent of a device that is only there to acknowledge
 
 ## Open work
 
-- **Stop needing a capture.** Linking works from a single captured frame, but the sustained video
-  still wants a recorded session: the camera resends a small window (units 0–73, about 63 times each)
-  instead of advancing, and the pointer stalls near unit 194. Leaving the acknowledgement field at
-  the captured value instead of sending zero was tried and made no difference. What distinguishes the
-  working runs is that the camera linked while receiving a *complete recorded session*; the next
-  thing to compare is the counters and acknowledgements the camera sees during linking, not
-  afterwards.
+- **Stop needing a capture.** Linking works from a single captured frame, but sustained video from
+  the derived path stalls — the camera resends units 0–73 about 63 times each and the pointer sticks
+  near 194. The firmware receiver logic explains why (see "What the firmware's receiver does, and why
+  video stalls"): the acknowledgement is strictly **in-order** and stops at the first missing unit,
+  so a single permanently-lost unit pins it. The recorded session only worked because it had no hole.
+  The fix is not a latched linking value: generate `+44`/`+46` from a real **per-unit received
+  bitmap merged across both dongles** (first hole `| 0x8000`, and the top of the contiguous run),
+  and keep receive loss low enough that retransmissions fill holes. This removes the dependence on a
+  complete recording.
 - **Reduce the loss.** 611 units were lost in 40 s on one dongle, which costs frames and key frames.
   The usual levers apply: a second dongle merged in, a better antenna, a shorter distance.
 - **Make re-linking automatic.** Today the sync point is tied to the recording; a run that starts
