@@ -70,6 +70,10 @@ the derived-session path is close but not there yet.
   straight after the camera answers leaves it stuck half linked and it never sends video.
 - **A monitor power-on starts with a broadcast sweep** to `01:00:00:00:00:00` with no pair ID, and
   the session's counters start over.
+- **The monitor echoes one byte of the camera's status frame.** Body `+41` of every poll matched
+  body `+53` of the camera's most recent status frame in 703 of 703 pairs measured — it is the
+  monitor showing it heard the camera, and an emulator that sends an invented value there is not
+  doing what the monitor does.
 - **The camera's answer is a 96-byte status frame.** A receiver that only looks at video packets
   concludes the camera never answered, which sent this investigation down a false trail for a while.
 - **Not every packet starts a block.** A packet can begin in the middle of a block, with no `rdhM`

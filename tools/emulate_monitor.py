@@ -153,11 +153,12 @@ def cmd_listen(a):
 
 
 # --------------------------------------------------------------------- replay
-def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, tick=None):
+def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None):
     """Copy a real poll and update only the fields that change every cycle.
 
     ack is the cumulative 'next expected unit' pointer the monitor reports in
-    body +44 and +46; tick is the small counter at +41 that rises with time.
+    body +44 and +46; echo is the byte at +41, which mirrors body +53 of the
+    camera's latest status frame and is how the monitor shows it heard the camera.
     """
     f = bytearray(base)
     if countdown is not None:
@@ -168,8 +169,8 @@ def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, tick=None
     struct.pack_into('<I', f, 24 + 0, counter)
     struct.pack_into('<I', f, 24 + 20, us)
     struct.pack_into('<I', f, 24 + 32, token)
-    if tick is not None:
-        f[24 + 41] = tick & 0xff
+    if echo is not None:
+        f[24 + 41] = echo & 0xff
     if ack is not None:
         ack &= 0x7ff
         struct.pack_into('<H', f, 24 + 44, 0x8000 | ((ack + 1) & 0x7ff))
@@ -226,7 +227,7 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
     n = base[10]
     cam = base[4:10]
     ack = None
-    tick = b[41]
+    echo = [b[41]]
     t_end = time.monotonic() + seconds
     last = time.monotonic()
     last_seen = time.monotonic()
@@ -237,7 +238,7 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
         last = now
         us = (us + int(dt * 1e6)) & 0xffffffff
         token = (token - int(dt * 1e6)) & 0xffffffff
-        seen, ack = pump(rx, ack)
+        seen, ack = pump(rx, ack, echo)
         if seen:
             last_seen = now
         elif now - last_seen > 4:
@@ -246,14 +247,13 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
             break
         for countdown in (712, 800):
             send(tx, iface, patch_poll(base, cnt, countdown, n, us, token, slot,
-                                       ack if ack is not None else 0, tick), rate)
+                                       ack if ack is not None else 0, echo[0]), rate)
             sent += 1
             time.sleep(0.0006)
         if cts is not None:
             send(tx, iface, cts, None)
         cnt += 1
         n = (n + 0x10) & 0xff
-        tick = (tick + 1) & 0xff
         wait_until(now + interval)
     print('streamed %d frames in %.0f s to %s, ack ended at %s' % (
         sent, seconds, addr(cam), 'none' if ack is None else ack), flush=True)
@@ -402,7 +402,7 @@ def derive_templates(linked, rate=None):
 
     Only a handful of bytes differ between the monitor's three states, and the
     reply-window countdowns are fixed, so a single captured poll is enough to
-    impersonate a monitor â€” a recording of a whole session is not needed.
+    impersonate a monitor ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a recording of a whole session is not needed.
     """
     out = {'linked': (bytes(linked), rate)}
     for state, link_state in (('search', 0), ('heard', 1)):
@@ -448,7 +448,7 @@ def packet_units(f):
     return unit, span
 
 
-def pump(rx, ack):
+def pump(rx, ack, echo=None):
     """Drain the camera's frames. Returns (frames seen, ack pointer).
 
     Any frame from the camera counts as "heard", including its 96-byte status
@@ -464,6 +464,9 @@ def pump(rx, ack):
         if f is None or len(f) < 24 or f[16:22] != b'BK7231':
             continue
         n += 1
+        if len(f) == 96 and echo is not None:
+            # body +53 of the camera's status is what the monitor echoes at +41
+            echo[0] = f[24 + 53]
         if len(f) >= 24 + 512:
             u = packet_units(f)
             if u is not None:
@@ -480,7 +483,7 @@ def send_discovery(tx, iface, tmap, slot, cnt, us, token):
 def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     """Follow the camera through searching -> heard -> linked, like a real monitor.
 
-    A monitor that powers on starts a *new* session: counters from 1 and its Âµs
+    A monitor that powers on starts a *new* session: counters from 1 and its Ãƒâ€šÃ‚Âµs
     token near the top of its range, falling. Replaying an old token from a
     recording makes the camera treat the frames as a stale session, so `fresh`
     starts these values over instead of inheriting them from the templates.
@@ -491,7 +494,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     us = 0 if fresh else int.from_bytes(base[24 + 20:24 + 24], 'little')
     token = 0xfffe0000 if fresh else int.from_bytes(base[24 + 32:24 + 36], 'little')
     n = 0xa0 if fresh else base[10]
-    tick = 0 if fresh else base[24 + 41]
+    echo = [0 if fresh else base[24 + 41]]
     ack = None
     phase = 'search'
     phase_at = time.monotonic()
@@ -509,7 +512,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
         us = (us + int(dt * 1e6)) & 0xffffffff
         token = (token - int(dt * 1e6)) & 0xffffffff
 
-        seen, ack = pump(rx, ack)
+        seen, ack = pump(rx, ack, echo)
         if seen:
             quiet_since = now
         if phase == 'linked' and now - quiet_since > 2.0:
@@ -553,7 +556,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
                 # Until a video packet has been seen there is no honest
                 # acknowledgement to send: leave the field as captured rather
                 # than claim unit 0, which makes the camera restart its stream.
-                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack, tick), rate)
+                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack, echo[0]), rate)
                 sent += 1
                 time.sleep(0.0006)
             if cts is not None:
@@ -566,7 +569,6 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
                 time.strftime('%H:%M:%S'), phase, sent, 'none' if ack is None else ack), flush=True)
         cnt += 1
         n = (n + 0x10) & 0xff
-        tick = (tick + 1) & 0xff
         wait_until(now + period)
 
 

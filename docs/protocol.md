@@ -207,7 +207,8 @@ Body, 124 bytes, offsets counted from byte 24. The `searching` column applies be
 | +30 | `0d` searching, `8d` linked | `0d` | `8d` |
 | +32 | u32 down-counter, echoed by the camera | | |
 | +36 | `d0 02 00 05`: 720 and 1280, the video size | | |
-| +40 | `ff`, then a small counter at +41, then `0a ff` | | |
+| +40 | `ff`, then `0a ff` around the echo byte | | |
+| +41 | the byte at body +53 of the camera's latest status frame, echoed back | | |
 | +44 | u16: next unit the monitor expects, with `0x8000` set | | |
 | +46 | u16: last unit the monitor received (0..2047) | | |
 
