@@ -315,17 +315,20 @@ def replay_cycle(tx, rx, a, frames, reply_at):
     last_mon = {}
     last_cts = None
     search_tmpl = None
+    last_sent = None
     for rel, f, rate in frames:
         if not synced and rel >= reply_at:
             # The monitor only steps to "heard" once the camera answers. Keep
             # polling while we wait, like the monitor does, or the camera has
-            # nothing to answer.
+            # nothing to answer. Windows that start after the search phase have
+            # no search frame to reuse, so fall back to the last frame sent.
             deadline = time.monotonic() + 20
             got = 0
             cnt = us = None
+            wait_tmpl = search_tmpl or last_sent or (f, rate)
             while time.monotonic() < deadline:
-                if search_tmpl is not None:
-                    tf, trate = search_tmpl
+                if wait_tmpl is not None:
+                    tf, trate = wait_tmpl
                     send(tx, a.iface, patch_poll(tf, 0 if cnt is None else cnt, None,
                                                  tf[10], 0 if us is None else us, 0, tf[24 + 4] & 0x0f), trate)
                     cnt = 0 if cnt is None else cnt + 1
@@ -348,6 +351,7 @@ def replay_cycle(tx, rx, a, frames, reply_at):
             struct.pack_into('<I', g, 24 + 32, (0xffffffff - int((rel - base) * 1e6)) & 0xffffffff)
             f = bytes(g)
         send(tx, a.iface, f, rate)
+        last_sent = (f, rate)
         if len(f) >= 148 and f[16:22] == b'MR6612':
             last_mon[f[4:10]] = (f, rate)
             if f[24 + 28] == 0:
@@ -402,7 +406,7 @@ def derive_templates(linked, rate=None):
 
     Only a handful of bytes differ between the monitor's three states, and the
     reply-window countdowns are fixed, so a single captured poll is enough to
-    impersonate a monitor ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a recording of a whole session is not needed.
+    impersonate a monitor ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â a recording of a whole session is not needed.
     """
     out = {'linked': (bytes(linked), rate)}
     for state, link_state in (('search', 0), ('heard', 1)):
@@ -490,7 +494,7 @@ def send_discovery(tx, iface, tmap, slot, cnt, us, token):
 def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     """Follow the camera through searching -> heard -> linked, like a real monitor.
 
-    A monitor that powers on starts a *new* session: counters from 1 and its Ãƒâ€šÃ‚Âµs
+    A monitor that powers on starts a *new* session: counters from 1 and its ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Âµs
     token near the top of its range, falling. Replaying an old token from a
     recording makes the camera treat the frames as a stale session, so `fresh`
     starts these values over instead of inheriting them from the templates.
@@ -538,7 +542,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
                 f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
                 send(tx, iface, bytes(f2), rate)
                 sent += 1
-                cnt += 1
+                n = (n + 0x10) & 0xff      # the frame counter advances per copy
                 time.sleep(0.0005)
             if seen:
                 phase, phase_at = 'heard', now
@@ -551,7 +555,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
                 f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
                 send(tx, iface, bytes(f2), rate)
                 sent += 1
-                cnt += 1
+                n = (n + 0x10) & 0xff      # the frame counter advances per copy
                 time.sleep(0.0005)
             if now - phase_at > 0.06:
                 phase, phase_at = 'linked', now
@@ -593,7 +597,7 @@ def cmd_link(a):
     tx = open_tx(a.iface)
     rx = open_rx(a.rx or a.iface)
     print('emulating the monitor for %s (templates from %s)' % (addr(cam), a.pcap), flush=True)
-    link_loop(tx, rx, a.iface, tmap, cts, a.seconds, a.interval)
+    link_loop(tx, rx, a.iface, tmap, cts, a.seconds, a.interval, fresh=False)
 
 
 # ----------------------------------------------------------------------- poll

@@ -59,14 +59,20 @@ are enough — 212 bytes of pcap).
 
 Measured: the camera answered, walked `01 00` → `03 01` → `03 03` and started sending video. But
 video did not sustain: the camera then cycled units 0–73 about 63 times each while the
-acknowledgement pointer climbed to 195 and stopped. Getting the derived frames right took a
-correction: a slot poll differs from a linked one in only five bytes, and discovery frames differ
-from both (see [protocol.md](protocol.md#the-frame)); an earlier version patched fields that are
-actually identical, which made the derived frames subtly wrong. Even with the frames now matching
-the measurements byte for byte, the one-frame path still does not sustain video, while every run
-that began by replaying a *complete recorded session* does. So the difference is not in the frame
-contents an emulator derives, but in something the camera latches while a real session is being
-replayed — the next thing to isolate.
+acknowledgement pointer climbed to about 200 and stopped.
+
+Two bisection results narrow down why, and they are worth knowing on their own:
+
+- **The other camera slots do not matter.** A capture filtered to contain only this camera's polls,
+  the broadcast discovery frames and CTS still links and streams (`ack` reached 920), so an emulator
+  does not have to fake the other three slots.
+- **The search phase does matter.** Replaying only the transition and linked frames (4.2–6.0 s of
+  the recording) links but produces no video at all. Every run that sustains starts by replaying the
+  search phase.
+
+So what the camera needs is in the search phase's frames or their timing, not in the later ones.
+Starting the derived session from the template's own counters instead of resetting them helped
+(`ack` 196 → 314) but did not fix it.
 
 ## What we learned about the link
 
