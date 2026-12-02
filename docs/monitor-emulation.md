@@ -80,7 +80,8 @@ One measurement points at the receiver rather than the camera: polling less ofte
 one-frame path get further before it stalls (`ack` 287 → 475 at a 20 ms poll interval). The
 transmitting dongle cannot receive while it sends, so it may be losing the front of the camera's
 first key frame — which the same camera delivers fine when the run starts by replaying a session at
-the monitor's normal cadence. That is the most promising thing to chase next.
+the monitor's normal cadence. Dropping the transmit power to 10 dBm, so the two dongles interfere
+less, changed nothing (299), so if this is the cause it is not simple front-end overload.
 
 ## What we learned about the link
 
