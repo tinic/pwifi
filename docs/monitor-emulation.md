@@ -292,6 +292,29 @@ P-frames between those IDRs is a separate question that belongs to the radio-sid
 the `StartRecvPic`/`StopRecvPic` continuous-stream control is in the media library and is referenced
 by `MOVW`/`MOVT` immediates (no literal-pool pointer to chase), not yet traced.
 
+## Trying the I-frame enable bit
+
+The mapping is a straight copy — block byte `N` = frame byte `0x14 + N` — so block `+0x24` (link
+state) is frame `+0x38`, which is body `+28`, the byte that really does read `3` when linked. That
+puts block `+0x22` at **body `+26`**, and the emulator now sets bit `0x20` there when run with
+`--request-idr`.
+
+Measured, same camera, same setup, 50 s runs:
+
+| | distinct units | IDR headers | P-frame headers |
+|---|---|---|---|
+| without `--request-idr` | 127 | 30 | 1709 |
+| with `--request-idr` | 86 | 151 | 1058 |
+
+So the firmware reading is right in the direction it predicts — the camera asks for far more
+key frames once that bit is set — but it does not give sustained video, and the distinct-unit count
+went down rather than up. The camera keeps retransmitting a small window either way.
+
+Two things this rules out: the camera is not purely request-driven (it produces P-frame headers
+without the bit), and the periodic-IDR path is not what gates the stream. That leaves the air
+scheduler and the continuous-stream control (`StartRecvPic`/`StopRecvPic`), which the firmware note
+already places in the media library rather than in the code that has been read.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces

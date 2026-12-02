@@ -30,6 +30,11 @@ RADIOTAP_FLAGS = 1 << 1
 # across a search burst: two interleaved series, most of a millisecond apart.
 SEARCH_COUNTDOWNS = (4984, 5072, 4625, 4360, 3913, 3648, 3201, 2936,
                      2489, 2224, 1777, 1512, 1065, 800)
+# Ask the camera for periodic I-frames (body +26 bit 0x20, which the firmware
+# reads as block +0x22 bit 0x20). Without it the camera emits one key frame on
+# link-up and then stops.
+REQUEST_IDR = False
+
 # The two rates a search burst alternates between, in radiotap 500 kb/s units.
 RATE_CCK = 11      # 5.5 Mb/s
 RATE_OFDM = 12     # 6 Mb/s
@@ -193,6 +198,8 @@ def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None
     struct.pack_into('<I', f, 24 + 32, token)
     if echo is not None:
         f[24 + 41] = echo & 0xff
+    if REQUEST_IDR:
+        f[24 + 26] |= 0x20
     if ack is not None:
         ack &= 0x7ff
         struct.pack_into('<H', f, 24 + 44, 0x8000 | ((ack + 1) & 0x7ff))
@@ -720,6 +727,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--iface', default='wlan1', help='monitor interface to transmit on')
     ap.add_argument('--pcap', default=os.path.expanduser('~/startcap/ch14.pcap'))
+    ap.add_argument('--request-idr', action='store_true',
+                    help='ask the camera for periodic key frames (body +26 bit 0x20)')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     p = sub.add_parser('listen', help='print camera/monitor frames heard')
@@ -765,6 +774,8 @@ def main():
     p.set_defaults(func=cmd_poll)
 
     a = ap.parse_args()
+    global REQUEST_IDR
+    REQUEST_IDR = bool(getattr(a, 'request_idr', False))
     a.func(a)
 
 
