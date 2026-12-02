@@ -427,10 +427,23 @@ a frozen stream and a full one. Measured on a 60 s run from the one-frame identi
 | ack | climbed to 1934, wrapped, and kept going (197 → 637 → 1009) |
 
 So a camera can be brought up and kept streaming indefinitely from a **single captured frame**, with
-no vendor monitor and no recorded session. What limits the picture now is ordinary reception loss:
-that capture was one dongle and the extractor still reports ~1820 units lost, so the video decodes
-only in patches. The receiver merges both dongles already; the emulator does too for its
-acknowledgements, but the capture used for extraction was single-dongle.
+no vendor monitor and no recorded session.
+
+It also needs only **one dongle**. The same radio transmits the polls and hears the camera's replies
+(`--iface wlan1 --rx wlan1`), which is the configuration that matters in the cab. Measured over 55 s
+that way, with a second dongle used only to record what was on the air:
+
+| | result |
+|---|---|
+| distinct units received | **2048 of 2048** |
+| video active | every second, 1–55 s |
+| rate | ~210 video packets/s median |
+| ack | 1555 → 1846 → wrapped → 374 → 680, cycling continuously |
+
+What limits the picture is no longer the link, it is reception loss on that one radio: a single
+capture typically loses enough units that only some frames reassemble, which is the same problem
+described in [protocol.md](protocol.md#what-a-listener-loses-measured). Merging a second dongle is
+the lever there, but the emulator no longer *requires* one.
 
 ## Running it
 
