@@ -23,8 +23,10 @@ import sys
 import time
 
 ETH_P_ALL = 0x0003
-RADIOTAP_RATE = 1 << 2
 RADIOTAP_FLAGS = 1 << 1
+RADIOTAP_RATE = 1 << 2
+RADIOTAP_TX_FLAGS = 1 << 15
+TX_FLAG_NOACK = 0x0008
 
 # Microseconds until the camera's reply window, as the monitor counts them down
 # across a search burst: two interleaved series, most of a millisecond apart.
@@ -35,49 +37,64 @@ SEARCH_COUNTDOWNS = (4984, 5072, 4625, 4360, 3913, 3648, 3201, 2936,
 # link-up and then stops.
 REQUEST_IDR = False
 
-# Filling the selective-ack bitmap makes the camera skip what we have, which is
-# efficient but removes redundancy: the vendor monitor leaves it zero almost
-# always, so the camera re-sends the window and every unit gets repeated chances.
+# Filling the selective-ack bitmap lets the camera resend only missing holes
+# instead of the whole window. Leave on unless testing --no-sack.
 SACK_ON = True
 
-# The two rates a search burst alternates between, in radiotap 500 kb/s units.
+# The two rates a poll alternates between, in radiotap 500 kb/s units.
 RATE_CCK = 11      # 5.5 Mb/s
 RATE_OFDM = 12     # 6 Mb/s
 
 
 def radiotap(rate=None, flags=0):
-    """Minimal transmit radiotap header: flags + optional rate."""
-    present = 0
-    body = b''
+    """Minimal transmit radiotap header with F_TX_NOACK.
+
+    F_TX_NOACK is essential for unicast injected frames (such as CTS): without
+    it, mac80211/mt7601u waits for an 802.11 ACK that never arrives and retries
+    each CTS 8 times over ~8 ms, jamming the camera's reply window and filling
+    the TX queue with stale polls.
+    """
+    present = RADIOTAP_TX_FLAGS
+    body = bytearray()
     if flags:
         present |= RADIOTAP_FLAGS
         body += struct.pack('<B', flags)
     if rate:
         present |= RADIOTAP_RATE
         body += struct.pack('<B', rate)
-    return struct.pack('<BBHI', 0, 0, 8 + len(body), present) + body
+    if len(body) & 1:                       # TX_FLAGS (u16) is 2-byte aligned
+        body.append(0)
+    body += struct.pack('<H', TX_FLAG_NOACK)
+    return struct.pack('<BBHI', 0, 0, 8 + len(body), present) + bytes(body)
 
 
 def radiotap_parse(pkt):
-    """(frame, rate_500k, flags) from a received radiotap packet."""
+    """(frame, rate_500k, flags) from a received radiotap packet. Strips FCS if present."""
     if len(pkt) < 8:
         return None, None, 0
     rtlen = struct.unpack('<H', pkt[2:4])[0]
+    if rtlen > len(pkt):
+        return None, None, 0
     present = struct.unpack('<I', pkt[4:8])[0]
     p, q = 8, present
     while q & 0x80000000:
+        if p + 4 > rtlen:
+            return None, None, 0
         q = struct.unpack('<I', pkt[p:p + 4])[0]
         p += 4
     if present & 1:
         p = ((p + 7) & ~7) + 8
     flags = rate = None
     if present & 2:
-        flags = pkt[p]
+        flags = pkt[p] if p < rtlen else 0
         p += 1
     if present & 4:
-        rate = pkt[p]
+        rate = pkt[p] if p < rtlen else None
         p += 1
-    return pkt[rtlen:], rate, flags or 0
+    fr = pkt[rtlen:]
+    if (flags or 0) & 0x10 and len(fr) >= 28:
+        fr = fr[:-4]
+    return fr, rate, flags or 0
 
 
 def addr(b):
@@ -86,7 +103,9 @@ def addr(b):
 
 def open_tx(iface):
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
     s.bind((iface, 0))
+    s.setblocking(False)
     return s
 
 
@@ -142,7 +161,11 @@ def pcap_frames(path):
 
 
 def send(sock, iface, frame, rate=None):
-    sock.send(radiotap(rate, 0) + frame)
+    try:
+        sock.send(radiotap(rate, 0) + frame)
+        return True
+    except (BlockingIOError, OSError):
+        return False
 
 
 def wait_until(t):
@@ -230,10 +253,15 @@ def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None
         f[24 + 26] |= 0x20
     if ack is not None:
         ack &= 0x7ff
-        struct.pack_into('<H', f, 24 + 44, 0x8000 | ((ack + 1) & 0x7ff))
-        struct.pack_into('<H', f, 24 + 46, ack)
+        cur = (ack + 1) & 0x7ff
+        hi = rx_state.highest if (rx_state is not None and rx_state.highest is not None) else ack
+        struct.pack_into('<H', f, 24 + 44, 0x8000 | cur)
+        struct.pack_into('<H', f, 24 + 46, hi & 0x7ff)
         if rx_state is not None and SACK_ON:
-            f[24 + 48:24 + 84] = sack_bytes(rx_state, (ack + 1) & 0x7ff)
+            if hi != ack:
+                f[24 + 48:24 + 84] = sack_bytes(rx_state, cur)
+            else:
+                f[24 + 48:24 + 84] = b'\x00' * 36
     return bytes(f)
 
 
@@ -303,37 +331,56 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
     ack = None
     rx_state = Received()
     echo = [b[41]]
+    last_vid = [0.0]
+    tx_done = [0]
+    last_sent_cnt = 0
     t_end = time.monotonic() + seconds
     last = time.monotonic()
     last_seen = time.monotonic()
     sent = 0
-    n_hold = 0
     while time.monotonic() < t_end:
+        # Wait until previous poll left the radio and channel is quiet so ACKs stay fresh
+        wait_cap = time.monotonic() + 0.15
+        while time.monotonic() < wait_cap:
+            s2, ack = pump(rx, rx_state, echo, last_vid, tx_done, tx)
+            if s2:
+                last_seen = time.monotonic()
+            tx_clear = (last_sent_cnt == 0) or (tx_done[0] >= last_sent_cnt)
+            if tx_clear and time.monotonic() - last_vid[0] >= 0.0010:
+                break
+            time.sleep(0.00025)
         now = time.monotonic()
         dt = now - last
         last = now
         us = (us + int(dt * 1e6)) & 0xffffffff
         token = (token - int(dt * 1e6)) & 0xffffffff
-        seen, ack = pump(rx, rx_state, echo)
-        if seen:
-            last_seen = now
-        elif now - last_seen > 4:
+        if now - last_seen > 4:
             print('%s %s went quiet, stopping the stream so it can be re-linked' % (
                 time.strftime('%H:%M:%S'), addr(cam)), flush=True)
             break
-        for countdown in (712, 800):
-            send(tx, iface, patch_poll(base, cnt, countdown, n, us, token, slot,
-                                       ack if ack is not None else 0, echo[0], rx_state), rate)
-            sent += 1
-            time.sleep(0.0006)
+        send(tx, iface, patch_poll(base, cnt, 712, n, us, token, slot,
+                                   ack if ack is not None else 0, echo[0], rx_state), RATE_CCK)
+        sent += 1
+        time.sleep(0.00055)
+        send(tx, iface, patch_poll(base, cnt, 800, n, us, token, slot,
+                                   ack if ack is not None else 0, echo[0], rx_state), RATE_OFDM)
+        sent += 1
         if cts is not None:
+            time.sleep(0.0004)
             send(tx, iface, cts, None)
+        last_sent_cnt = cnt
         cnt += 1
-        n_hold += 1
-        if n_hold >= 7:                  # the monitor holds each value ~14 frames
-            n_hold = 0
-            n = (n + 0x10) & 0xff
-        wait_until(now + interval)
+        n = (n + 0x10) & 0xff
+        target = last + interval
+        while time.monotonic() < target:
+            s2, ack = pump(rx, rx_state, echo, last_vid, tx_done, tx)
+            if s2:
+                last_seen = time.monotonic()
+            rem = target - time.monotonic()
+            if rem > 0.0005:
+                time.sleep(min(0.0004, rem - 0.0002))
+            else:
+                time.sleep(0)
     print('streamed %d frames in %.0f s to %s, ack ended at %s' % (
         sent, seconds, addr(cam), 'none' if ack is None else ack), flush=True)
 
@@ -528,33 +575,59 @@ def packet_units(f):
 
     Uses the transport header, not the blocks: a packet whose first bytes are
     the continuation of a block that began in an earlier packet has no block
-    header at body+16, but its unit numbers are still there.
+    header at body+16, but its unit numbers are still there. If a 'Mend' (dneM)
+    ring-buffer wrap marker appears, cover through unit 2047 so the in-order
+    cursor wraps cleanly to 0 even if a trailing dummy packet is missed.
     """
     b = f[24:]
     if len(b) < 16 + 512 or b[8:10] != b'\xc0\xc0':
         return None
     unit = struct.unpack('<H', b[0:2])[0]
     span = (len(b) - 16) // 512
+    for k in range(span):
+        if b[16 + k * 512:20 + k * 512] == b'dneM':
+            span = max(span, 2048 - unit)
+            break
     return unit, span
 
 
-def pump(socks, rx_state, echo=None):
+def pump(socks, rx_state, echo=None, last_vid=None, tx_done=None, tx_sock=None):
     """Drain every receive socket into one bitmap. Returns (frames seen, ack).
 
     Any frame from the camera counts as "heard", including its 96-byte status
     replies; only video packets set bits in the bitmap. Merging several dongles
     here is the point: a unit one dongle missed is usually heard by the other,
     and a hole that is filled lets the in-order cursor move on.
+    Also tracks mac80211 TX-completion echoes (rate is None on MR6612) so the
+    poll loop never queues stale polls behind a busy channel.
     """
     n = 0
+    if tx_sock is not None and tx_done is not None:
+        while True:
+            try:
+                pkt = tx_sock.recv(4096)
+            except (BlockingIOError, OSError):
+                break
+            f, rate, _ = radiotap_parse(pkt)
+            if f is not None and rate is None and len(f) >= 148 and f[16:22] == b'MR6612':
+                c = struct.unpack('<I', f[24:28])[0]
+                if c > tx_done[0]:
+                    tx_done[0] = c
     for sock in (socks if isinstance(socks, (list, tuple)) else [socks]):
         while True:
             try:
                 pkt = sock.recv(4096)
             except (BlockingIOError, OSError):
                 break
-            f, _, _ = radiotap_parse(pkt)
-            if f is None or len(f) < 24 or f[16:22] != b'BK7231':
+            f, rate, _ = radiotap_parse(pkt)
+            if f is None or len(f) < 24:
+                continue
+            if rate is None and tx_done is not None and len(f) >= 148 and f[16:22] == b'MR6612':
+                c = struct.unpack('<I', f[24:28])[0]
+                if c > tx_done[0]:
+                    tx_done[0] = c
+                continue
+            if f[16:22] != b'BK7231':
                 continue
             n += 1
             if len(f) == 96 and echo is not None:
@@ -564,6 +637,8 @@ def pump(socks, rx_state, echo=None):
                 u = packet_units(f)
                 if u is not None:
                     rx_state.accept(u[0], u[1])
+                    if last_vid is not None:
+                        last_vid[0] = time.monotonic()
     return n, rx_state.ack()
 
 
@@ -608,7 +683,9 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     token = 0xfffe0000 if fresh else int.from_bytes(base[24 + 32:24 + 36], 'little')
     n = 0xa0 if fresh else base[10]
     echo = [0 if fresh else base[24 + 41]]
-    n_hold = 0
+    last_vid = [0.0]
+    tx_done = [0]
+    last_linked_cnt = 0
     rx_state = Received()
     ack = None
     phase = 'search'
@@ -627,11 +704,14 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
         us = (us + int(dt * 1e6)) & 0xffffffff
         token = (token - int(dt * 1e6)) & 0xffffffff
 
-        seen, ack = pump(rx, rx_state, echo)
+        seen, ack = pump(rx, rx_state, echo, last_vid, tx_done, tx)
         if seen:
             quiet_since = now
         if phase == 'linked' and now - quiet_since > 2.0:
             phase, phase_at = 'search', now
+            rx_state = Received()
+            ack = None
+            last_linked_cnt = 0
             print('%s camera went quiet, searching again' % time.strftime('%H:%M:%S'), flush=True)
             send_discovery(tx, iface, tmap, slot, cnt, us, token)
 
@@ -655,19 +735,38 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
             sent += len(SEARCH_COUNTDOWNS)
             if now - phase_at > 0.05:
                 phase, phase_at = 'linked', now
+                time.sleep(0.025)            # let search/heard frames finish leaving the radio
                 print('%s linked, polling and acking' % time.strftime('%H:%M:%S'), flush=True)
             period = 0.0073
         else:
-            tmpl, rate = tmap['linked']
-            for countdown in (712, 800):
-                # Until a video packet has been seen there is no honest
-                # acknowledgement to send: leave the field as captured rather
-                # than claim unit 0, which makes the camera restart its stream.
-                send(tx, iface, patch_poll(tmpl, cnt, countdown, n, us, token, slot, ack, echo[0], rx_state), rate)
-                sent += 1
-                time.sleep(0.0006)
+            tmpl, _ = tmap['linked']
+            # Wait until the previous poll left the radio (TX echo) and the channel is
+            # quiet after any camera burst so stale ACKs never build up in the TX queue.
+            wait_cap = time.monotonic() + 0.15
+            while time.monotonic() < wait_cap:
+                s2, ack = pump(rx, rx_state, echo, last_vid, tx_done, tx)
+                if s2:
+                    quiet_since = time.monotonic()
+                tx_clear = (last_linked_cnt == 0) or (tx_done[0] >= last_linked_cnt)
+                if tx_clear and time.monotonic() - last_vid[0] >= 0.0010:
+                    break
+                time.sleep(0.00025)
+            now_tx = time.monotonic()
+            dt2 = now_tx - prev
+            prev = now_tx
+            us = (us + int(dt2 * 1e6)) & 0xffffffff
+            token = (token - int(dt2 * 1e6)) & 0xffffffff
+            # Until a video packet has been seen there is no honest acknowledgement to
+            # send: leave the field as captured rather than claim unit 0.
+            send(tx, iface, patch_poll(tmpl, cnt, 712, n, us, token, slot, ack, echo[0], rx_state), RATE_CCK)
+            sent += 1
+            time.sleep(0.00055)
+            send(tx, iface, patch_poll(tmpl, cnt, 800, n, us, token, slot, ack, echo[0], rx_state), RATE_OFDM)
+            sent += 1
             if cts is not None:
+                time.sleep(0.0004)
                 send(tx, iface, cts, None)
+            last_linked_cnt = cnt
             period = interval
 
         if now - last_log > 5:
@@ -675,11 +774,17 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
             print('%s %-7s sent=%d ack=%s' % (
                 time.strftime('%H:%M:%S'), phase, sent, 'none' if ack is None else ack), flush=True)
         cnt += 1
-        n_hold += 1
-        if n_hold >= 7:                  # the monitor holds each value ~14 frames
-            n_hold = 0
-            n = (n + 0x10) & 0xff
-        wait_until(now + period)
+        n = (n + 0x10) & 0xff            # real monitor steps addr2[0] high nibble once per poll pair
+        target = prev + period
+        while time.monotonic() < target:
+            s2, ack = pump(rx, rx_state, echo, last_vid, tx_done, tx)
+            if s2:
+                quiet_since = time.monotonic()
+            rem = target - time.monotonic()
+            if rem > 0.0005:
+                time.sleep(min(0.0004, rem - 0.0002))
+            else:
+                time.sleep(0)
 
 
 def cmd_link(a):

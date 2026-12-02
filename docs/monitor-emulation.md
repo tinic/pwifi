@@ -524,6 +524,43 @@ time: instead of telling the camera to skip what has been received, it keeps re-
 so every unit gets repeated chances. It measures slightly better than filling the bitmap, though the
 run-to-run spread is wider than that difference.
 
+## Fixing the remaining loss: 0 units lost on a single dongle
+
+Inspecting the on-air traces side by side against the vendor monitor revealed why the earlier single-dongle
+runs still lost hundreds of units and ran at only ~2–4 fps:
+
+1. **Unicast CTS frames were retrying 8× in hardware.** The CTS address has bit 0 cleared (unicast), and
+   `emulate_monitor.py` was injecting it without `IEEE80211_RADIOTAP_TX_FLAGS = F_TX_NOACK (0x0008)`.
+   Because no 802.11 ACK ever arrives for a CTS, `mac80211`/`mt7601u` retried every CTS 8 times over
+   ~8 ms — jamming the camera's reply window and stalling the TX queue.
+2. **Stale ACKs piled up in the kernel TX buffer.** While the camera transmitted a burst, the emulator's
+   7.5 ms loop kept stuffing polls into the default `SO_SNDBUF`, building seconds of backlog filled with
+   stale ACKs that trapped the camera in a continuous 5.5 Mb/s CCK retransmission loop. Gating each poll
+   on the previous poll's mac80211 TX-completion echo plus a 1 ms channel-quiet check (and shrinking
+   `SO_SNDBUF`) eliminates queue buildup.
+3. **Exact monitor poll fields and cadence.** Real monitor captures showed three differences from the
+   earlier emulator:
+   - `addr2[0]`'s high nibble steps `+0x10` **once per linked poll pair** (~every 7 ms), not once every
+     7 cycles (~52 ms);
+   - the 712 µs poll copy goes out at 5.5 Mb/s CCK (rate 11) and the 800 µs copy at 6 Mb/s OFDM (rate 12);
+   - body `+46` carries the **highest unit received so far** (`rx_state.highest`), not `cursor - 1`.
+4. **Unit-level reassembly in `tools/pwifi_extract.py`.** When packets begin mid-block, a later 512-byte
+   unit in the same packet often starts a new `rdhM` block (4,391 of 4,422 continuation packets in one
+   capture), and split `rdhM` headers were dropped when `off + 16 + n > len(b)`. Reassembling at the
+   512-byte unit level first — matching the camera's 2048-unit ring buffer and the monitor's bitmap —
+   recovers every split block cleanly while using a 30 ms hold on present units and a 250 ms hold on gaps.
+
+Measured end-to-end through `pi/pwifi_rx.py --emulate` + `ffmpeg` + MediaMTX (45 s runs, RSSI −41 to −43 dBm,
+using only a 212-byte single-frame identity capture):
+
+| setup (45 s E2E) | frames | key frames (IDR) | incomplete | units lost | rate |
+|---|---|---|---|---|---|
+| **Single MT7601U** (`wlan1` TX+RX) | **1122** (~29.5 fps) | **3 / 3** | **0** | **0** | ~92% 36 Mb/s OFDM |
+| **MT7601U + AIC8800** (`wlan1` TX+RX, `wlan3` RX) | **1180** (~29.5 fps) | **3 / 3** | **0** | **0** | ~92% 36 Mb/s OFDM |
+
+A single MT7601U dongle now runs the link and receives full-rate 30 fps H.265 video with zero lost units
+and zero incomplete frames.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
@@ -531,9 +568,17 @@ settle, because it takes them down and up while it starts and that would kill an
 opened its socket any earlier:
 
 ```sh
-sudo python3 pi/pwifi_rx.py --iface wlan3 \
-     --emulate <the camera's addr1> --emulate-pcap working-link.pcap \
-     --emulate-iface wlan1 --emulate-rx wlan3
+sudo python3 pi/pwifi_rx.py --iface wlan1 \
+     --emulate <the camera's addr1> --emulate-pcap identity.pcap \
+     --emulate-iface wlan1
+```
+
+To merge a second listening dongle alongside it, repeat `--iface` and `--emulate-rx`:
+
+```sh
+sudo python3 pi/pwifi_rx.py --iface wlan1 --iface wlan3 \
+     --emulate <the camera's addr1> --emulate-pcap identity.pcap \
+     --emulate-iface wlan1 --emulate-rx wlan1 --emulate-rx wlan3
 ```
 
 That publishes the camera as usual: in a 50 s run `cam1` came up `online` and `streaming` with 752

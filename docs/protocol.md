@@ -75,7 +75,7 @@ Each block starts with a 16-byte header and occupies `ceil((16 + length) / 512)`
 
 The camera firmware builds these blocks in a ring buffer. The function is at offset `0x560d8` of the decompressed app (see [hardware.md](hardware.md)): it writes the magic, length, counter and timestamp, then copies the optional 16-byte frame header followed by the data.
 
-**A packet does not always begin a block.** When a block is larger than the packet, the next packet starts in the middle of it: there is no `rdhM` at body +16, and the next block header only appears at the following 512-byte unit boundary (body +528 or +1040). Retransmissions of single units look the same way. A parser that insists on `rdhM` at body +16 drops those packets silently — in one capture that was two thirds of the video packets. **The parser now treats the bytes after the transport header as the rest of the block in that case**, which matters twice over: the data is recovered, and the receiver's view of what it holds matches what it acknowledges (dropping them made the receiver ack units it never passed on, so the camera stopped resending them).
+**A packet does not always begin a block.** When a block is larger than the packet or a retransmission sends a subset of units, a packet can start in the middle of a block (no `rdhM` at body +16) and then begin a new `rdhM` block at body +528 or +1040. `pwifi_extract.py` therefore reassembles at the **512-byte unit level** first (matching the camera's 2048-unit ring buffer and the monitor's own per-unit bitmap), and parses `rdhM` / `dneM` / `pmjM` across the contiguous stream of units.
 
 Two other 4-byte markers can appear at a unit boundary in the ring buffer:
 
@@ -209,16 +209,17 @@ Body, 124 bytes, offsets counted from byte 24. The `searching` column applies be
 | +36 | `d0 02 00 05`: 720 and 1280, the video size | | |
 | +40 | `ff`, then `0a ff` around the echo byte | | |
 | +41 | the byte at body +53 of the camera's latest status frame, echoed back | | |
-| +44 | u16: next unit the monitor expects, with `0x8000` set | | |
-| +46 | u16: last unit the monitor received (0..2047) | | |
+| +44 | u16: first missing unit (`cursor`, next unit expected), with `0x8000` set | | |
+| +46 | u16: highest unit received so far (`0..2047`; equals `cursor - 1` when there is no hole) | | |
+| +48..+83 | 36-byte (288-bit) selective-ACK bitmap, aligned to `cursor & ~7`; bit `k` set = unit `(cursor & ~7) + k` received | | |
 
 The broadcast discovery frames that start a session use addr1 `01:00:00:00:00:00`, a pair ID of zero in addr2, and slot `c0`.
 
 ### Timing
 
-- **Two copies per poll.** Once linked, the 712 µs copy goes out first, the 800 µs copy about 0.6 ms later. They share the +0 counter and the `n` nibble. In a search burst the copies alternate between 5.5 Mb/s CCK (radiotap rate 11) and 6 Mb/s OFDM (rate 12), which is why the gaps alternate between about 0.57 and 0.37 ms.
+- **Two copies per poll.** Once linked, the 712 µs copy goes out first at 5.5 Mb/s CCK (rate 11), and the 800 µs copy about 0.6 ms later at 6 Mb/s OFDM (rate 12). They share the +0 counter and the `n` nibble, and `n` steps by `+0x10` once per poll pair (~every 7 ms). In a search burst the 14 copies alternate between 5.5 Mb/s CCK and 6 Mb/s OFDM.
 - **Cadence.** A linked slot is polled every ~7 ms, two frames each: ~240 frames/s, which is what the original monitor does. While searching, it sends a whole 14-copy burst every ~7 ms — a burst takes about 7 ms, then there is a short gap before the next — and it answers a camera's reply with a heard burst within about 4 ms.
-- **CTS before the reply window.** About 1 ms after the 800 µs copy the monitor sends a CTS to the camera, with a duration of roughly 354 µs, which reserves the medium for the reply. In the one capture available its address was the camera's addr1 with the lowest bit of the first octet cleared (e.g. `…:24` for a `…:25` addr1); whether that clearing is intentional is not known.
+- **CTS before the reply window.** About 1 ms after the 800 µs copy the monitor sends a CTS to the camera, with a duration of roughly 354 µs, which reserves the medium for the reply. Because its address has bit 0 cleared (`24:…` = unicast), an injector on mac80211 **must** set `IEEE80211_RADIOTAP_TX_FLAGS = F_TX_NOACK (0x0008)` in the transmit radiotap header; otherwise the WiFi hardware retries every CTS 8 times over ~8 ms, jamming the camera's reply window and filling the TX queue with stale polls.
 
 ### What the camera answers with
 
@@ -227,7 +228,8 @@ The broadcast discovery frames that start a session use addr1 `01:00:00:00:00:00
 
 ### What an emulator has to get right
 
-- **The acknowledgement counters at +44 and +46 must advance with what was received, and they are off by one from each other.** `+46` is the last unit received, inclusive: a block that starts at unit 176 and covers three units is acknowledged as `178`. `+44` is that value plus one, with bit 15 set. Acknowledging `unit + span` — one unit too far — makes the camera stop sending video after a few seconds and fall back to status frames only, so the difference matters.
+- **Set `F_TX_NOACK` in the transmit radiotap header and never let polls pile up in the kernel TX queue.** Without `F_TX_NOACK`, unicast CTS frames trigger 8× hardware retries; combined with a deep kernel socket buffer, polls queue up seconds behind real time and feed the camera stale ACKs, trapping it in a 5.5 Mb/s CCK retransmission loop (~2–4 fps). Waiting for each poll's mac80211 TX-completion echo and a brief channel-quiet pause keeps every ACK fresh.
+- **The acknowledgement counters at +44 and +46.** `+44` is `0x8000 | cursor` (first missing unit) and `+46` is the highest unit received so far (`cursor - 1` when contiguous). Stepping `addr2[0]`'s high nibble once per poll pair (~7 ms) makes the camera re-read the updated ACK/SACK every cycle.
 - **The handshake is reactive, so a replay has to sync to the camera.** In a recording the camera first answers at 4.015 s and the monitor moves to "heard" four milliseconds later; the transition follows the camera's reply, not the monitor's clock. Replaying it on the recording's schedule fails whenever the camera answers at a different moment, which is why a camera can look "stuck half linked" even though nothing is wrong with it. Hold the replay at the point of the first reply, keep polling while waiting, and continue when the camera answers.
 
 ## Status frames (summary)

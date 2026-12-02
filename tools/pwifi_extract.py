@@ -108,11 +108,13 @@ def radiotap_strip(pkt):
 
 # --------------------------------------------------------------------------- pWiFi video layer
 def video_blocks(frame):
-    """Yield (unit, span, payload) for every block in a camera video frame.
+    """Yield (unit, 1, raw_512b) for every 512-byte unit carried in a camera video frame.
 
-    Normal 'Mhdr' (rdhM) blocks carry payload bytes. Ring-buffer end markers
-    'Mend' (dneM) jump directly to unit 0 (payload=None), and 'Mjmp' (pmjM)
-    alignment padding skips 1 unit (payload=None).
+    The camera's packetizer writes 'Mhdr' (rdhM), 'Mend' (dneM), and 'Mjmp' (pmjM)
+    blocks into a 2048-unit ring buffer of 512-byte slots, and the radio may split
+    multi-unit blocks across 802.11 frames or retransmit single units. Reassembling
+    at the 512-byte unit level first (matching the monitor's own unit bitmap) handles
+    arbitrary packet boundaries and single-unit retransmissions cleanly.
     """
     if len(frame) < 24 + 512 or frame[0] != 0x08 or frame[16:22] != b'BK7231':
         return
@@ -120,47 +122,25 @@ def video_blocks(frame):
     if b[8:10] != b'\xc0\xc0':                  # filler / status aggregates use c0 00
         return
     unit = struct.unpack('<H', b[0:2])[0]
-    off = 16
-    if b[off:off + 4] not in (b'rdhM', b'dneM', b'pmjM'):
-        # A packet can begin in the middle of a block that started in an earlier
-        # packet: there is no block header here, and these bytes are simply the
-        # rest of that block. Dropping such packets loses their units and makes
-        # a receiver's view diverge from what it acknowledges.
-        span = (len(b) - off) // 512
-        if span:
-            yield unit, span, b[off:off + span * 512]
-        return
-    while off + 16 <= len(b):
-        tag = b[off:off + 4]
-        if tag == b'rdhM':
-            n = struct.unpack('<H', b[off + 4:off + 6])[0]
-            span = -(-(16 + n) // 512)          # a block occupies whole 512-byte units
-            if span < 1 or off + 16 + n > len(b):
-                break
-            yield unit, span, b[off + 16:off + 16 + n]
-            off += 512 * span
-            unit = (unit + span) % UNITS
-        elif tag == b'dneM':                    # 'Mend': end of 2048-unit ring buffer -> wrap to 0
-            yield unit, UNITS - unit, None
-            break                               # any remaining units in this packet are stale RAM
-        elif tag == b'pmjM':                    # 'Mjmp': 512-byte alignment skip
-            yield unit, 1, None
-            off += 512
-            unit = (unit + 1) % UNITS
-        else:
-            break
+    n_units = (len(b) - 16) // 512
+    for k in range(n_units):
+        off = 16 + k * 512
+        yield (unit + k) % UNITS, 1, b[off:off + 512]
 
 
 class Reassembler:
-    """Orders blocks by unit number, lets retransmissions replace earlier copies,
-    and writes complete frames (starting at the first VPS) to `out`."""
+    """Orders 512-byte units by unit number, lets retransmissions replace earlier
+    copies, parses rdhM/dneM/pmjM blocks across unit boundaries, and writes
+    complete H.265 frames (starting at the first VPS+IDR) to `out`."""
 
     def __init__(self, out, stats, hold=HOLD):
         self.out = out
         self.hold = hold
+        self.present_hold = min(hold, 0.03)     # brief wait on present units for corrupt-copy replacement
         self.stats = stats
-        self.pending = {}          # unit -> [t, span, payload]
+        self.pending = {}          # unit -> [t, raw_512b]
         self.cursor = None
+        self.blk_rem = 0           # bytes remaining in current rdhM block
         self.frame = None
         self.started = False
         self.ps = {}               # latest VPS/SPS/PPS, written in front of every IDR
@@ -173,27 +153,27 @@ class Reassembler:
             return                                  # late copy of a unit already consumed
         if unit in self.pending:
             prev = self.pending[unit]
-            if prev[2] != payload or t - prev[0] > 0.004:
+            if prev[1] != payload or t - prev[0] > 0.004:
                 self.n['retrans'] += 1              # real retransmission (not an immediate dual-dongle duplicate)
-            prev[1] = span
-            prev[2] = payload                       # newest copy wins
+            prev[1] = payload                       # newest copy wins
         else:
-            self.pending[unit] = [t, span, payload]
+            self.pending[unit] = [t, payload]
         self.flush(t)
 
     def flush(self, now, final=False):
         while self.pending:
             if self.cursor in self.pending:
-                t, span, pl = self.pending[self.cursor]
-                if not final and now - t < self.hold:
-                    return                           # still inside the retransmission window
+                t, raw = self.pending[self.cursor]
+                if not final and now - t < self.present_hold:
+                    return                           # brief window for corrupt-first-copy replacement
                 del self.pending[self.cursor]
-                self.consume(pl)
-                self.cursor = (self.cursor + span) % UNITS
-                # purge any queued units jumped over by a multi-unit span (e.g. Mend wrap)
-                stale = [u for u in self.pending if (u - self.cursor) % UNITS > UNITS // 2]
-                for u in stale:
-                    del self.pending[u]
+                step = self.consume_unit(self.cursor, raw)
+                self.cursor = (self.cursor + step) % UNITS
+                if step > 1:
+                    # purge any queued tail units jumped over by a 'Mend' wrap to 0
+                    stale = [u for u in self.pending if (u - self.cursor) % UNITS > UNITS // 2]
+                    for u in stale:
+                        del self.pending[u]
             else:
                 oldest = min(v[0] for v in self.pending.values())
                 if not final and now - oldest < self.hold:
@@ -201,22 +181,44 @@ class Reassembler:
                 nxt = min(self.pending, key=lambda u: (u - self.cursor) % UNITS)
                 self.n['skipped_units'] += (nxt - self.cursor) % UNITS
                 self.cursor = nxt
+                self.blk_rem = 0
                 if self.frame is not None:
                     self.frame['broken'] = True      # the gap fell inside this frame
 
-    def consume(self, pl):
-        if pl is None:                               # ring-buffer wrap ('Mend') or alignment ('Mjmp')
-            return
-        if pl[:3] == MAGIC and len(pl) >= 16:
-            self.finish()
-            size = pl[5] | pl[6] << 8 | pl[7] << 16
-            self.frame = dict(kind=pl[3], size=size, data=bytearray(pl[16:]), broken=False)
+    def _append_payload(self, chunk):
+        if chunk and self.frame is not None:
+            self.frame['data'] += chunk
             if len(self.frame['data']) >= self.frame['size']:
                 self.finish()
-        elif self.frame is not None:
-            self.frame['data'] += pl
-            if len(self.frame['data']) >= self.frame['size']:
+
+    def consume_unit(self, u, raw):
+        if self.blk_rem > 0:
+            take = min(self.blk_rem, 512)
+            self._append_payload(raw[:take])
+            self.blk_rem -= take
+            return 1
+        tag = raw[:4]
+        if tag == b'rdhM':
+            n = struct.unpack('<H', raw[4:6])[0]
+            if n == 0 or n > 65000:
+                return 1
+            first_take = min(n, 512 - 16)
+            pl = raw[16:16 + first_take]
+            self.blk_rem = n - first_take
+            if pl[:3] == MAGIC and len(pl) >= 16:
                 self.finish()
+                size = pl[5] | pl[6] << 8 | pl[7] << 16
+                self.frame = dict(kind=pl[3], size=size, data=bytearray(pl[16:]), broken=False)
+                if len(self.frame['data']) >= self.frame['size']:
+                    self.finish()
+            else:
+                self._append_payload(pl)
+            return 1
+        if tag == b'dneM':                          # 'Mend': end of 2048-unit ring buffer -> wrap to 0
+            return UNITS - u
+        if tag == b'pmjM':                          # 'Mjmp': 512-byte alignment skip
+            return 1
+        return 1                                    # orphaned continuation after a lost rdhM header
 
     def finish(self):
         f = self.frame

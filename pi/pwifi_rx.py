@@ -230,10 +230,9 @@ def start_emulator(a, log):
         log('emulate_monitor.py not found next to pwifi_rx.py')
         return None
     cmd = [sys.executable, tool, '--iface', a.emulate_iface, '--pcap', a.emulate_pcap,
-           'replay', '--from', '0', '--to', '6', '--sync', '--stream', '3600',
-           '--loop', '--total', '0', '--camera', a.emulate]
-    if a.emulate_rx:
-        cmd += ['--rx', a.emulate_rx]
+           'link', '--camera', a.emulate, '--seconds', '0']
+    for rx_if in (a.emulate_rx or []):
+        cmd += ['--rx', rx_if]
     log('emulating the monitor for %s on %s' % (a.emulate, a.emulate_iface))
     return subprocess.Popen(cmd)
 
@@ -248,16 +247,17 @@ def main():
     ap.add_argument('--iface', action='append', default=None,
                     help="monitor interface (repeatable); default 'auto' finds USB dongles")
     ap.add_argument('--rtsp', default='rtsp://127.0.0.1:8554', help='RTSP server base URL')
-    ap.add_argument('--hold', type=float, default=0.1, help='seconds to wait for retransmissions')
+    ap.add_argument('--hold', type=float, default=0.25, help='seconds to wait for retransmissions on a gap')
     ap.add_argument('--cameras', default='/var/lib/pwifi/cameras.json',
                     help='file that remembers which camera is cam1, cam2, ...')
     ap.add_argument('--status', default='/run/pwifi/status.json', help='status JSON for the web UI')
     ap.add_argument('--emulate', default=None, metavar='ADDR1',
                     help="stand in for the vendor monitor for this camera, so it streams with no screen")
     ap.add_argument('--emulate-pcap', default=None,
-                    help='capture of a working link to replay the handshake from (with --emulate)')
+                    help='capture of a working link (or 1-frame identity pcap) to derive templates from')
     ap.add_argument('--emulate-iface', default='wlan1', help='interface to transmit on (with --emulate)')
-    ap.add_argument('--emulate-rx', default=None, help='interface to hear the camera on (with --emulate)')
+    ap.add_argument('--emulate-rx', action='append', default=None,
+                    help='interface to hear the camera on (repeatable; default: --emulate-iface)')
     a = ap.parse_args()
     a.iface = a.iface or ['auto']
 
