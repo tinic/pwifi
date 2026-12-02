@@ -2,44 +2,87 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0d10">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=2">
-<title>Cameras</title>
+<link rel="stylesheet" href="style.css?v=3">
+<title>pwifi HUD</title>
 </head>
-<body>
-<header id="bar">
-  <nav id="cams" aria-label="Cameras"></nav>
+<body class="hud-awake">
+
+<!-- Full-bleed video stage: always covers 100% of the screen -->
+<main id="stage" data-layout="single" data-fit="cover"></main>
+
+<!-- Subtle always-visible top-left HUD telemetry pill -->
+<div id="hud-top" class="hud-layer">
+  <button id="hud-status" class="pill status-pill" title="Show controls">
+    <span id="status-dot" class="dot"></span>
+    <span id="status-name">Cameras</span>
+    <span id="status-meta" class="meta"></span>
+  </button>
   <div class="spacer"></div>
-  <div class="seg" role="group" aria-label="Layout">
-    <button data-layout="single" title="One camera">1</button>
-    <button data-layout="pip" title="Picture in picture">PiP</button>
-    <button data-layout="grid" title="All cameras">Grid</button>
+  <div id="hud-signal" class="pill signal-pill" hidden>
+    <span id="signal-bars" class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <span id="signal-text"></span>
   </div>
-  <button id="btn-rec" class="icon" title="Recordings">Rec</button>
-  <button id="btn-settings" class="icon" title="Settings">Set</button>
-  <button id="btn-full" class="icon" title="Full screen">Full</button>
-</header>
-
-<main id="stage" data-layout="single"></main>
-
-<div id="empty" hidden>
-  <h1>No cameras yet</h1>
-  <p>Waiting for a camera on channel 14. Check that the camera has power and the MT7601U WiFi adapter is plugged in.</p>
-  <p id="empty-detail"></p>
 </div>
 
-<dialog id="rec-dialog">
+<!-- Auto-hiding bottom touch dock -->
+<div id="hud-dock" class="hud-layer">
+  <nav id="cams" class="cam-strip" aria-label="Cameras"></nav>
+  <div class="dock-bar" role="toolbar" aria-label="HUD Controls">
+    <button id="btn-guides" class="hud-btn" title="Parking guides" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20L9 4M19 20L15 4M7.5 14h9M6.3 18h11.4M8.5 10h7"/></svg>
+      <span>Guides</span>
+    </button>
+    <button id="btn-mirror" class="hud-btn" title="Mirror image" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M8 7l-5 5 5 5V7zM16 7l5 5-5 5V7z"/></svg>
+      <span>Mirror</span>
+    </button>
+    <button id="btn-fit" class="hud-btn" title="Toggle Fill / Fit" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg>
+      <span id="fit-label">Fill</span>
+    </button>
+    <button id="btn-layout" class="hud-btn" title="Switch layout" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="12" y="12" width="7" height="6" rx="1"/></svg>
+      <span id="layout-label">Single</span>
+    </button>
+    <button id="btn-rec" class="hud-btn" title="Recordings">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+      <span>Rec</span>
+    </button>
+    <button id="btn-settings" class="hud-btn" title="Settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+      <span>Set</span>
+    </button>
+    <button id="btn-full" class="hud-btn" title="Full screen">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+      <span>Full</span>
+    </button>
+  </div>
+</div>
+
+<!-- Waiting / no cameras state -->
+<div id="empty" hidden>
+  <div class="empty-card">
+    <div class="radar" aria-hidden="true"></div>
+    <h1>Waiting for camera</h1>
+    <p>Listening on channel 14 via MT7601U. Check that the camera has power.</p>
+    <p id="empty-detail" class="empty-detail"></p>
+  </div>
+</div>
+
+<!-- Recordings sheet -->
+<dialog id="rec-dialog" class="sheet">
   <form method="dialog" class="dlg-head">
     <h2>Recordings</h2>
     <select id="rec-cam" aria-label="Camera"></select>
-    <button class="icon" value="close" title="Close">Close</button>
+    <button class="close-btn" value="close" title="Close" aria-label="Close">✕</button>
   </form>
   <div id="rec-body">
     <video id="rec-video" controls playsinline hidden></video>
@@ -47,15 +90,16 @@
   </div>
 </dialog>
 
-<dialog id="set-dialog">
+<!-- Settings sheet -->
+<dialog id="set-dialog" class="sheet">
   <form method="dialog" class="dlg-head">
     <h2>Settings</h2>
-    <button class="icon" value="close" title="Close">Close</button>
+    <button class="close-btn" value="close" title="Close" aria-label="Close">✕</button>
   </form>
   <div id="set-body"></div>
-  <p class="hint">Tip: on the tablet use the browser menu, "Add to Home screen", to run this full screen like an app.</p>
+  <p class="hint">Tip: tap anywhere on the video to show or hide controls. Add this page to your home screen for full-screen kiosk mode.</p>
 </dialog>
 
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

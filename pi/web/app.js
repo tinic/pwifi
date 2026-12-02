@@ -1,6 +1,7 @@
 'use strict';
-// pwifi single-origin viewer. Live video: HEVC MSE over WebSocket (/ws/camN) with
-// automatic fallback to on-demand H.264 MSE (/ws/camN_h264) and native HLS (/hls/camN/index.m3u8).
+// pwifi full-bleed touch HUD viewer.
+// Live video: HEVC MSE over WebSocket (/ws/camN) with automatic fallback to
+// on-demand H.264 MSE (/ws/camN_h264) and native HLS (/hls/camN/index.m3u8).
 
 const $ = (s, el = document) => el.querySelector(s);
 const h = (tag, attrs = {}, ...kids) => {
@@ -15,12 +16,18 @@ const h = (tag, attrs = {}, ...kids) => {
 
 const ui = {
   layout: localStorage.getItem('layout') || 'single',
+  fit: localStorage.getItem('fit') || 'cover',
   main: localStorage.getItem('main') || null,
   inset: localStorage.getItem('inset') || null,
 };
-const cams = new Map();          // name -> {status, player}
+const cams = new Map(); // name -> {status, player}
 let lastRadio = null;
-const save = () => { for (const k of ['layout', 'main', 'inset']) if (ui[k]) localStorage.setItem(k, ui[k]); };
+
+const save = () => {
+  for (const k of ['layout', 'fit', 'main', 'inset']) {
+    if (ui[k]) localStorage.setItem(k, ui[k]);
+  }
+};
 
 function mseClass() {
   return window.ManagedMediaSource || window.MediaSource || null;
@@ -31,6 +38,58 @@ function wsUrl(path) {
   return `${proto}//${location.host}${path}`;
 }
 
+// ---------------------------------------------------------------- HUD auto-hide
+let hudTimer = null;
+function wakeHud(keep = false) {
+  document.body.classList.add('hud-awake');
+  clearTimeout(hudTimer);
+  if (!keep && !$('#rec-dialog').open && !$('#set-dialog').open) {
+    hudTimer = setTimeout(() => {
+      if (!$('#rec-dialog').open && !$('#set-dialog').open) {
+        document.body.classList.remove('hud-awake');
+      }
+    }, 5000);
+  }
+}
+
+function toggleHud() {
+  if (document.body.classList.contains('hud-awake')) {
+    clearTimeout(hudTimer);
+    document.body.classList.remove('hud-awake');
+  } else {
+    wakeHud();
+  }
+}
+
+$('#hud-dock').addEventListener('pointerdown', () => wakeHud());
+$('#hud-status').addEventListener('click', (e) => { e.stopPropagation(); toggleHud(); });
+
+// Swipe left/right on the stage to switch cameras when multiple exist
+let touchStartX = null;
+let touchStartY = null;
+$('#stage').addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1) {
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+  }
+}, { passive: true });
+
+$('#stage').addEventListener('touchend', (e) => {
+  if (touchStartX == null || e.changedTouches.length !== 1) return;
+  const dx = e.changedTouches[0].clientX - touchStartX;
+  const dy = e.changedTouches[0].clientY - touchStartY;
+  touchStartX = touchStartY = null;
+  if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+    const names = online();
+    if (names.length > 1) {
+      const idx = names.indexOf(ui.main);
+      const next = names[(idx + (dx < 0 ? 1 : names.length - 1)) % names.length];
+      selectMain(next);
+      wakeHud();
+    }
+  }
+}, { passive: true });
+
 // ---------------------------------------------------------------- player
 class Player {
   constructor(name) {
@@ -38,19 +97,15 @@ class Player {
     this.video = h('video', { muted: true, autoplay: true, playsinline: true });
     this.video.muted = true;
     this.video.disableRemotePlayback = true;
-    this.label = h('div', { class: 'label' }, name);
-    this.msg = h('div', { class: 'msg' }, 'Connecting...');
+    this.tag = h('div', { class: 'tile-tag' }, name);
+    this.msgText = h('span', {}, 'Connecting...');
+    this.msg = h('div', { class: 'msg' }, this.msgText);
     this.guides = guidesSvg();
-    this.pipBtn = h('button', {
-      title: 'Pop out (picture in picture)',
-      onclick: (e) => { e.stopPropagation(); this.popOut(); }
-    }, 'Pop out');
-    const tools = h('div', { class: 'tools' }, this.pipBtn);
-    if (!document.pictureInPictureEnabled && !this.video.webkitSupportsPresentationMode) this.pipBtn.hidden = true;
     this.el = h('div', { class: 'tile', 'data-cam': name, onclick: () => onTileClick(name) },
-      this.video, this.guides, this.label, this.msg, tools);
+      this.video, this.guides, this.tag, this.msg);
     this.lastFrame = Date.now();
     this.attempt = 0;
+
     const tick = () => {
       this.lastFrame = Date.now();
       this.gotFrame = true;
@@ -63,11 +118,15 @@ class Player {
       this.gotFrame = true;
       this.msg.hidden = true;
     });
+
     this.start();
     this.watch = setInterval(() => this.watchdog(), 2000);
   }
 
-  setMsg(t) { this.msg.textContent = t; this.msg.hidden = false; }
+  setMsg(t) {
+    this.msgText.textContent = t;
+    this.msg.hidden = false;
+  }
 
   sources() {
     const MS = mseClass();
@@ -92,7 +151,7 @@ class Player {
     this.stop();
     const list = this.sources();
     if (!list.length) {
-      this.setMsg('Browser does not support MSE or HLS playback');
+      this.setMsg('Browser cannot play MSE or HLS video');
       return;
     }
     const [kind, path] = list[this.attempt % list.length];
@@ -163,7 +222,6 @@ class Player {
         }
         return;
       }
-      // Trim old buffer when idle to keep RAM flat on long drives
       if (this.video.buffered.length > 0) {
         const start = this.video.buffered.start(0);
         const end = this.video.buffered.end(this.video.buffered.length - 1);
@@ -261,81 +319,152 @@ class Player {
   watchdog() {
     const st = cams.get(this.name)?.status;
     const idle = Date.now() - this.lastFrame;
-    if (st && !st.streaming) { this.setMsg('Camera is not sending video'); return; }
+    if (st && !st.streaming) { this.setMsg('Camera not sending video'); return; }
     const limit = Date.now() - this.started < 12000 ? 12000 : 5000;
     if (idle > limit) {
       if (!this.gotFrame) this.attempt++;
-      this.setMsg('No picture, reconnecting...');
+      this.setMsg('Reconnecting...');
       this.start();
     }
   }
 
-  async popOut() {
-    try {
-      if (document.pictureInPictureElement === this.video) await document.exitPictureInPicture();
-      else if (this.video.requestPictureInPicture) await this.video.requestPictureInPicture();
-      else if (this.video.webkitSetPresentationMode) this.video.webkitSetPresentationMode('picture-in-picture');
-    } catch (e) { this.setMsg('Pop out not available: ' + e.message); }
-  }
-
   apply(st) {
-    this.label.textContent = st.label || st.name;
+    this.tag.textContent = st.label || st.name;
     this.el.classList.toggle('mirror', !!st.mirror);
     this.guides.style.display = st.guides ? '' : 'none';
   }
 }
 
+// High-contrast automotive backup trajectory guides
 function guidesSvg() {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('class', 'guides');
   svg.setAttribute('viewBox', '0 0 100 100');
   svg.setAttribute('preserveAspectRatio', 'none');
-  const band = (y1, y2, color) => {
-    const w1 = 18 + (y1 - 55) * 0.55, w2 = 18 + (y2 - 55) * 0.55;
-    for (const side of [-1, 1]) {
-      const l = document.createElementNS(ns, 'line');
-      l.setAttribute('x1', 50 + side * w1); l.setAttribute('y1', y1);
-      l.setAttribute('x2', 50 + side * w2); l.setAttribute('y2', y2);
-      l.setAttribute('stroke', color); l.setAttribute('stroke-width', '0.8');
-      l.setAttribute('vector-effect', 'non-scaling-stroke');
-      svg.append(l);
-    }
-    const t = document.createElementNS(ns, 'line');
-    t.setAttribute('x1', 50 - w1); t.setAttribute('x2', 50 + w1); t.setAttribute('y1', y1); t.setAttribute('y2', y1);
-    t.setAttribute('stroke', color); t.setAttribute('stroke-width', '0.6');
-    svg.append(t);
+
+  const addLine = (x1, y1, x2, y2, color, width) => {
+    const shadow = document.createElementNS(ns, 'line');
+    shadow.setAttribute('x1', x1); shadow.setAttribute('y1', y1);
+    shadow.setAttribute('x2', x2); shadow.setAttribute('y2', y2);
+    shadow.setAttribute('stroke', 'rgba(0,0,0,0.65)');
+    shadow.setAttribute('stroke-width', width + 1.4);
+    shadow.setAttribute('stroke-linecap', 'round');
+    shadow.setAttribute('vector-effect', 'non-scaling-stroke');
+    svg.append(shadow);
+
+    const l = document.createElementNS(ns, 'line');
+    l.setAttribute('x1', x1); l.setAttribute('y1', y1);
+    l.setAttribute('x2', x2); l.setAttribute('y2', y2);
+    l.setAttribute('stroke', color);
+    l.setAttribute('stroke-width', width);
+    l.setAttribute('stroke-linecap', 'round');
+    l.setAttribute('vector-effect', 'non-scaling-stroke');
+    svg.append(l);
   };
-  band(55, 70, '#3ccf7a'); band(70, 85, '#f2b13d'); band(85, 100, '#ff5a5a');
+
+  const band = (y1, y2, color) => {
+    const w1 = 16 + (y1 - 54) * 0.62;
+    const w2 = 16 + (y2 - 54) * 0.62;
+    addLine(50 - w1, y1, 50 - w2, y2, color, 3.2);
+    addLine(50 + w1, y1, 50 + w2, y2, color, 3.2);
+    // Horizontal tick marks
+    addLine(50 - w1, y1, 50 - w1 + 5, y1, color, 2.4);
+    addLine(50 + w1 - 5, y1, 50 + w1, y1, color, 2.4);
+  };
+
+  band(54, 70, '#22c55e');
+  band(70, 85, '#f59e0b');
+  band(85, 99, '#ef4444');
+  // Center hitch alignment tick
+  addLine(50, 93, 50, 99, 'rgba(255,255,255,0.85)', 2.2);
+
   svg.style.display = 'none';
   return svg;
 }
 
-// ---------------------------------------------------------------- layout
-function online() { return [...cams.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })); }
+// ---------------------------------------------------------------- layout & HUD sync
+function online() {
+  return [...cams.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+function activeCam() {
+  return ui.main ? cams.get(ui.main) : null;
+}
+
+function updateSettings(cam, patch) {
+  return fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cam, ...patch }),
+  }).then(poll);
+}
 
 function render() {
   const names = online();
   $('#empty').hidden = names.length > 0;
   if (!names.includes(ui.main)) ui.main = names[0] || null;
   if (!names.includes(ui.inset) || ui.inset === ui.main) ui.inset = names.find((n) => n !== ui.main) || null;
+
   const stage = $('#stage');
   stage.dataset.layout = ui.layout === 'pip' && !ui.inset ? 'single' : ui.layout;
+  stage.dataset.fit = ui.fit;
+
   const cols = names.length <= 1 ? 1 : names.length <= 4 ? 2 : 3;
   stage.style.gridTemplateColumns = ui.layout === 'grid' ? `repeat(${cols}, 1fr)` : '';
+
   for (const n of names) {
     const el = cams.get(n).player.el;
     el.classList.toggle('main', n === ui.main);
     el.classList.toggle('inset', n === ui.inset);
     el.style.order = n === ui.main ? 0 : 1;
   }
-  for (const b of document.querySelectorAll('[data-layout]')) b.setAttribute('aria-pressed', b.dataset.layout === ui.layout);
+
+  // Camera switcher pills (only shown when > 1 camera)
   const nav = $('#cams');
-  nav.replaceChildren(...names.map((n) => {
-    const st = cams.get(n).status;
-    const dot = h('span', { class: 'dot ' + (st.streaming ? 'ok' : st.online ? 'warn' : '') });
-    return h('button', { class: 'cam-btn', 'aria-pressed': n === ui.main, onclick: () => { selectMain(n); } }, dot, st.label || n);
-  }));
+  if (names.length > 1) {
+    nav.replaceChildren(...names.map((n) => {
+      const st = cams.get(n).status;
+      const dot = h('span', { class: 'dot ' + (st.streaming ? 'ok' : st.online ? 'warn' : '') });
+      return h('button', {
+        class: 'cam-btn',
+        'aria-pressed': n === ui.main,
+        onclick: () => { selectMain(n); wakeHud(); },
+      }, dot, st.label || n);
+    }));
+  } else {
+    nav.replaceChildren();
+  }
+
+  // Top HUD status pill
+  const cur = activeCam()?.status;
+  const dot = $('#status-dot');
+  dot.className = 'dot ' + (cur?.streaming ? 'ok' : cur?.online ? 'warn' : '');
+  $('#status-name').textContent = cur ? (cur.label || cur.name) : 'No camera';
+  $('#status-meta').textContent = cur?.streaming ? `${Math.round(cur.fps)} fps` : cur?.online ? 'linked' : '';
+
+  // Signal pill
+  const sig = $('#hud-signal');
+  if (lastRadio && lastRadio.rssi_dbm != null) {
+    const dbm = lastRadio.rssi_dbm;
+    const lvl = dbm >= -55 ? 4 : dbm >= -67 ? 3 : dbm >= -78 ? 2 : 1;
+    $('#signal-bars').dataset.lvl = String(lvl);
+    $('#signal-text').textContent = `${dbm} dBm`;
+    sig.hidden = false;
+  } else {
+    sig.hidden = true;
+  }
+
+  // Quick-toggle dock states
+  $('#btn-guides').setAttribute('aria-pressed', !!cur?.guides);
+  $('#btn-mirror').setAttribute('aria-pressed', !!cur?.mirror);
+  $('#btn-fit').setAttribute('aria-pressed', ui.fit === 'contain');
+  $('#fit-label').textContent = ui.fit === 'cover' ? 'Fill' : 'Fit';
+
+  const layoutBtn = $('#btn-layout');
+  layoutBtn.hidden = names.length < 2;
+  $('#layout-label').textContent = ui.layout === 'pip' ? 'PiP' : ui.layout === 'grid' ? 'Grid' : 'Single';
+
   save();
 }
 
@@ -347,14 +476,61 @@ function selectMain(n) {
 }
 
 function onTileClick(n) {
-  if (ui.layout === 'pip' && n === ui.inset) { [ui.main, ui.inset] = [ui.inset, ui.main]; render(); }
-  else if (ui.layout === 'grid') selectMain(n);
-  else showBar();
+  if (ui.layout === 'pip' && n === ui.inset) {
+    [ui.main, ui.inset] = [ui.inset, ui.main];
+    render();
+    wakeHud();
+  } else if (ui.layout === 'grid') {
+    selectMain(n);
+    wakeHud();
+  } else {
+    toggleHud();
+  }
 }
 
-for (const b of document.querySelectorAll('[data-layout]')) {
-  b.addEventListener('click', () => { ui.layout = b.dataset.layout; render(); });
-}
+// ---------------------------------------------------------------- dock controls
+$('#btn-guides').addEventListener('click', () => {
+  const cur = activeCam()?.status;
+  if (!cur) return;
+  cur.guides = !cur.guides;
+  activeCam().player.apply(cur);
+  render();
+  wakeHud();
+  updateSettings(cur.name, { guides: cur.guides });
+});
+
+$('#btn-mirror').addEventListener('click', () => {
+  const cur = activeCam()?.status;
+  if (!cur) return;
+  cur.mirror = !cur.mirror;
+  activeCam().player.apply(cur);
+  render();
+  wakeHud();
+  updateSettings(cur.name, { mirror: cur.mirror });
+});
+
+$('#btn-fit').addEventListener('click', () => {
+  ui.fit = ui.fit === 'cover' ? 'contain' : 'cover';
+  render();
+  wakeHud();
+});
+
+$('#btn-layout').addEventListener('click', () => {
+  const order = ['single', 'pip', 'grid'];
+  ui.layout = order[(order.indexOf(ui.layout) + 1) % order.length];
+  render();
+  wakeHud();
+});
+
+$('#btn-full').addEventListener('click', async () => {
+  const el = document.documentElement;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  } else if (el.requestFullscreen || el.webkitRequestFullscreen) {
+    await (el.requestFullscreen || el.webkitRequestFullscreen).call(el).catch(() => {});
+  }
+  wakeHud();
+});
 
 // ---------------------------------------------------------------- status polling
 async function poll() {
@@ -363,14 +539,11 @@ async function poll() {
     lastRadio = st.radio || null;
     if (lastRadio) {
       const parts = [];
-      if (lastRadio.name) parts.push(`${lastRadio.name}: ${lastRadio.packets} frames heard`);
+      if (lastRadio.name) parts.push(`${lastRadio.name}: ${lastRadio.packets} pkts`);
       if (lastRadio.rssi_dbm != null) parts.push(`${lastRadio.rssi_dbm} dBm`);
-      if (lastRadio.emulator) parts.push(`emulator: ${lastRadio.emulator.phase}`);
+      if (lastRadio.emulator) parts.push(`link: ${lastRadio.emulator.phase}`);
       if (lastRadio.error) parts.push(lastRadio.error);
       $('#empty-detail').textContent = parts.join(' · ') || 'Waiting for MT7601U adapter...';
-    } else {
-      $('#empty-detail').textContent = Object.entries(st.interfaces || {})
-        .map(([k, v]) => `${k}: ${v} frames heard`).join(' · ') || 'Receiver not running.';
     }
     for (const c of st.cameras || []) {
       let e = cams.get(c.name);
@@ -385,45 +558,31 @@ async function poll() {
     render();
     if ($('#set-dialog').open) renderStats();
   } catch (e) {
-    $('#empty-detail').textContent = 'Cannot reach the Pi: ' + e.message;
+    $('#empty-detail').textContent = 'Cannot reach receiver: ' + e.message;
   }
 }
 
-// ---------------------------------------------------------------- fullscreen / bar
-let barTimer;
-function showBar() {
-  if (!document.body.classList.contains('fs')) return;
-  $('#bar').classList.add('show');
-  clearTimeout(barTimer);
-  barTimer = setTimeout(() => $('#bar').classList.remove('show'), 4000);
-}
-$('#btn-full').addEventListener('click', async () => {
-  const el = document.documentElement;
-  if (document.fullscreenElement || document.webkitFullscreenElement) {
-    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
-  } else if (el.requestFullscreen || el.webkitRequestFullscreen) {
-    await (el.requestFullscreen || el.webkitRequestFullscreen).call(el).catch(() => {});
-  }
-  document.body.classList.toggle('fs');
-  showBar();
-});
-document.addEventListener('fullscreenchange', () => {
-  document.body.classList.toggle('fs', !!document.fullscreenElement);
-});
-
-// ---------------------------------------------------------------- recordings
+// ---------------------------------------------------------------- recordings sheet
 const fmtDur = (s) => { s = Math.round(s); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, '0')}`; };
 const fmtMB = (b) => `${(b / 1048576).toFixed(1)} MB`;
+
 $('#btn-rec').addEventListener('click', () => {
   const sel = $('#rec-cam');
   sel.replaceChildren(...online().map((n) => h('option', { value: n }, cams.get(n).status.label || n)));
   sel.value = ui.main || '';
   $('#rec-video').hidden = true;
   $('#rec-dialog').showModal();
+  wakeHud(true);
   loadRecs();
 });
 $('#rec-cam').addEventListener('change', loadRecs);
-$('#rec-dialog').addEventListener('close', () => { const v = $('#rec-video'); v.pause(); v.removeAttribute('src'); v.load(); });
+$('#rec-dialog').addEventListener('close', () => {
+  const v = $('#rec-video');
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+  wakeHud();
+});
 
 async function loadRecs() {
   const cam = $('#rec-cam').value;
@@ -431,7 +590,7 @@ async function loadRecs() {
   list.replaceChildren(h('li', {}, h('span', {}, 'Loading...')));
   if (!cam) { list.replaceChildren(h('li', {}, h('span', {}, 'No cameras.'))); return; }
   let recs = [];
-  try { recs = await (await fetch('/api/recordings?cam=' + encodeURIComponent(cam))).json(); } catch (e) { /* empty */ }
+  try { recs = await (await fetch('/api/recordings?cam=' + encodeURIComponent(cam))).json(); } catch (_) { /* empty */ }
   if (!Array.isArray(recs) || !recs.length) { list.replaceChildren(h('li', {}, h('span', {}, 'No recordings yet.'))); return; }
   recs.reverse();
   list.replaceChildren(...recs.map((r) => {
@@ -440,57 +599,59 @@ async function loadRecs() {
     return h('li', {},
       h('span', {}, `${start.toLocaleString()} · ${fmtDur(r.duration)} · ${fmtMB(r.size)}`),
       h('button', { onclick: () => { const v = $('#rec-video'); v.hidden = false; v.src = '/api/recording?' + q; v.play().catch(() => {}); } }, 'Play'),
-      h('a', { href: '/api/recording?' + q + '&download=1' }, 'Download'));
+      h('a', { href: '/api/recording?' + q + '&download=1' }, 'Save'));
   }));
 }
 
-// ---------------------------------------------------------------- settings
+// ---------------------------------------------------------------- settings sheet
 $('#btn-settings').addEventListener('click', () => {
   const body = $('#set-body');
   const names = online();
-  if (!names.length) body.replaceChildren(h('p', {}, 'No cameras yet.'));
+  if (!names.length) body.replaceChildren(h('p', {}, 'No cameras detected yet.'));
   else body.replaceChildren(...names.map((n) => {
     const st = cams.get(n).status;
-    const post = (patch) => fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cam: n, ...patch })
-    }).then(poll);
     return h('div', { class: 'set-cam' },
-      h('h3', {}, n),
-      h('label', {}, 'Name', h('input', {
+      h('h3', {}, st.label || n),
+      h('label', { class: 'set-row' }, 'Camera name', h('input', {
         type: 'text',
         value: st.label || '',
-        placeholder: 'e.g. Rear, Hitch, Trailer left',
-        onchange: (e) => post({ label: e.target.value })
+        placeholder: 'e.g. Rear, Hitch, Trailer',
+        onchange: (e) => updateSettings(n, { label: e.target.value }),
       })),
-      h('label', {}, h('input', {
+      h('label', { class: 'set-row' }, 'Mirror image', h('input', {
         type: 'checkbox',
+        class: 'switch',
         checked: !!st.mirror,
-        onchange: (e) => post({ mirror: e.target.checked })
-      }), 'Mirror image (like a rear-view mirror)'),
-      h('label', {}, h('input', {
+        onchange: (e) => updateSettings(n, { mirror: e.target.checked }),
+      })),
+      h('label', { class: 'set-row' }, 'Parking guide lines', h('input', {
         type: 'checkbox',
+        class: 'switch',
         checked: !!st.guides,
-        onchange: (e) => post({ guides: e.target.checked })
-      }), 'Show parking guide lines'),
+        onchange: (e) => updateSettings(n, { guides: e.target.checked }),
+      })),
       h('div', { class: 'stats', 'data-stats': n }));
   }));
   renderStats();
   $('#set-dialog').showModal();
+  wakeHud(true);
 });
+
+$('#set-dialog').addEventListener('close', () => wakeHud());
 
 function renderStats() {
   for (const el of document.querySelectorAll('[data-stats]')) {
     const st = cams.get(el.dataset.stats)?.status;
     if (!st) continue;
     const rssi = lastRadio?.rssi_dbm != null ? ` · ${lastRadio.rssi_dbm} dBm` : '';
+    const emu = lastRadio?.emulator ? ` · link ${lastRadio.emulator.phase}` : '';
     const rate = st.streaming ? ` · ${st.fps} fps (${st.kbps} kbps)` : '';
-    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online, no video' : 'offline'}${rate}${rssi} · ` +
-      `${st.frames} frames · ${st.units_lost} units lost · ${st.incomplete} damaged · ${st.idr} key frames`;
+    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online' : 'offline'}${rate}${rssi}${emu} · ` +
+      `${st.frames} frames · ${st.units_lost} lost · ${st.incomplete} damaged · ${st.idr} IDR`;
   }
 }
 
+wakeHud();
 poll();
 setInterval(poll, 2000);
 render();
