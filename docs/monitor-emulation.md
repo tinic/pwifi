@@ -114,7 +114,6 @@ is worth having before going further:
 | `NO FPS over 10 sec timeout! reboot` | the camera reboots itself if it stops sending video for 10 s |
 
 ## What the firmware's receiver does, and why video stalls
-
 The Mars firmware is shared between the camera and the monitor, so the camera dump also contains the
 **receiver** side — the exact acknowledgement and windowing logic an emulator has to imitate. It was
 read from the decompiled application (loaded at its real base `0xA005C000`; the image Ghidra loads at
@@ -166,6 +165,28 @@ What this says an emulator must do to stream indefinitely, not just briefly:
   forward progress.
 - Respect the window geometry: ring of **2048** units, forward window of **1024**, units stored by
   `unit & 0x7ff`.
+
+## Implementing that receiver model
+
+The emulator now keeps the firmware's structure: a 2048-bit per-unit bitmap, an in-order consume
+cursor, and a 1024-unit window measured from the **cursor** (not from the highest unit seen — a
+retransmission of the hole sits behind the high-water mark and must still be accepted, which an
+earlier version of this got wrong). Both dongles feed the one bitmap, and the receive sockets now
+get a 4 MB buffer, which `pwifi_rx` always had and the emulator did not.
+
+Two measurements came out of it:
+
+- **The socket buffer mattered.** Before it, the emulator's cursor stalled around unit 267 while a
+  `tcpdump` on the same dongle had recorded every unit; with it, the cursor reached 394. A large
+  share of the "hole" was the emulator dropping frames, not the camera failing to send them.
+- **Not every stall is a hole.** In the two runs after both fixes, units 0–394 arrived with no gap
+  at all — the first missing unit was 395, which the camera never sent. The camera delivered one
+  key frame and then stopped sending video while continuing to answer polls.
+
+So the receiver model explains the earlier case where the same window (0–73) was retransmitted for
+ever, but it does not explain these runs: with nothing missing and the acknowledgements naming the
+correct cursor, the camera still stops after a single key frame. Whatever gates the next frame sits
+on the camera's transmit side, which is not in the receiver code this section describes.
 
 ## Running it
 

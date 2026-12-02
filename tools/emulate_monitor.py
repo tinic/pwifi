@@ -82,9 +82,28 @@ def open_tx(iface):
 
 def open_rx(iface):
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
     s.bind((iface, 0))
     s.setblocking(False)
     return s
+
+
+def open_rx_all(primary, extra):
+    """
+    Sockets to hear the camera on: the transmitting interface and any others.
+
+    Both dongles on a Pi hear the same frames but miss different ones, and the
+    firmware's in-order cursor stops at the first unit it lacks, so merging them
+    into one bitmap is what keeps a hole from pinning the stream.
+    """
+    socks = []
+    for name in [primary] + list(extra or []):
+        if name and name not in [s[0] for s in socks]:
+            try:
+                socks.append((name, open_rx(name)))
+            except OSError:
+                pass
+    return [s[1] for s in socks]
 
 
 def pcap_frames(path):
@@ -181,43 +200,58 @@ def patch_poll(base, counter, countdown, n, us, token, slot, ack=None, echo=None
     return bytes(f)
 
 
-def advance_ack(ack, unit):
-    """Move the cumulative ack forward if `unit` is ahead of it (mod 2048)."""
-    d = (unit - ack) % 2048
-    return unit if 0 < d < 1024 else ack
+class Received:
+    """What the monitor's receiver keeps, as the firmware does it.
 
-
-def ack_packet(ack, unit, span):
-    """Acknowledge a video packet only if it fills the next expected unit.
-
-    A monitor acknowledges a *contiguous* run of units, so jumping the pointer
-    over a unit it never received tells the camera something false. Holding it
-    instead makes the camera resend the gap, which is what we want.
+    A per-unit bitmap plus an in-order consume cursor: delivery advances only
+    while the next unit's bit is set and stops dead at the first hole, so the two
+    words on the wire are the top of the contiguous run (+46) and that hole with
+    0x8000 set (+44). A gap nobody fills pins both for ever, which is why video
+    can stall while the highest unit seen keeps climbing.
     """
-    last = (unit + span - 1) % 2048
-    if ack is None:
-        return last
-    expect = (ack + 1) % 2048
-    within = (expect - unit) % 2048 <= (last - unit) % 2048
-    return last if within else ack
+    RING = 2048
+    WINDOW = 1024
+    MASK = RING - 1
 
+    def __init__(self):
+        self.bits = bytearray(self.RING // 8)
+        self.cursor = None          # next unit to deliver, in order
+        self.highest = None         # highest unit accepted
 
-def drain_camera(rx, ack):
-    """Read what the camera sent and advance the ack pointer over its video units."""
-    while True:
-        try:
-            pkt = rx.recv(4096)
-        except (BlockingIOError, OSError):
-            return ack
-        f, _, _ = radiotap_parse(pkt)
-        if f is None or len(f) < 24 + 512 or f[16:22] != b'BK7231':
-            continue
-        u = packet_units(f)
-        if u is not None:
-            # +46 carries the last unit received, not the next one expected: a
-            # block starting at 176 covering 3 units is acknowledged as 178.
-            ack = ack_packet(ack, u[0], u[1])
-    return ack
+    def accept(self, unit, span):
+        """Set the bits for a packet's units, within 1024 of the consume cursor.
+
+        The window is measured from the cursor, not from the highest unit seen:
+        a retransmission of the hole sits *behind* the high-water mark, and it is
+        exactly the packet that lets the cursor move again.
+        """
+        for i in range(span):
+            u = (unit + i) & self.MASK
+            if self.cursor is None:
+                self.highest = self.cursor = u
+            if ((u - self.cursor) & self.MASK) >= self.WINDOW:
+                continue                       # outside the forward window: dropped
+            self.bits[u >> 3] |= 1 << (u & 7)
+            if self.highest is None or ((u - self.highest) & self.MASK) and \
+                    ((u - self.highest) & self.MASK) < self.WINDOW:
+                self.highest = u
+        self._advance()
+
+    def _advance(self):
+        """Walk the cursor forward while the next unit's bit is set."""
+        while self.cursor is not None:
+            b = self.bits[self.cursor >> 3]
+            bit = 1 << (self.cursor & 7)
+            if not b & bit:
+                return
+            self.bits[self.cursor >> 3] = b & ~bit   # consumed: clear it
+            self.cursor = (self.cursor + 1) & self.MASK
+
+    def ack(self):
+        """Top of the contiguous run, or None before anything has arrived."""
+        if self.cursor is None:
+            return None
+        return (self.cursor - 1) & self.MASK
 
 
 def stream(tx, rx, iface, base, cts, seconds, interval, rate):
@@ -230,6 +264,7 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
     n = base[10]
     cam = base[4:10]
     ack = None
+    rx_state = Received()
     echo = [b[41]]
     t_end = time.monotonic() + seconds
     last = time.monotonic()
@@ -241,7 +276,7 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
         last = now
         us = (us + int(dt * 1e6)) & 0xffffffff
         token = (token - int(dt * 1e6)) & 0xffffffff
-        seen, ack = pump(rx, ack, echo)
+        seen, ack = pump(rx, rx_state, echo)
         if seen:
             last_seen = now
         elif now - last_seen > 4:
@@ -275,7 +310,7 @@ def first_camera_frame_time(path):
 
 def cmd_replay(a):
     tx = open_tx(a.iface)
-    rx = open_rx(a.rx or a.iface) if (a.sync or a.stream) else None
+    rx = open_rx_all(a.iface, [a.rx]) if (a.sync or a.stream) else None
     if a.pause:
         print('staying silent for %.0f s so the camera drops any stale link' % a.pause, flush=True)
         time.sleep(a.pause)
@@ -336,7 +371,7 @@ def replay_cycle(tx, rx, a, frames, reply_at):
                                                  tf[10], 0 if us is None else us, 0, tf[24 + 4] & 0x0f), trate)
                     cnt = 0 if cnt is None else cnt + 1
                     us = 0 if us is None else us + 14000
-                n, _ = pump(rx, None)
+                n, _ = pump(rx, Received())
                 got += n
                 if got:
                     break
@@ -462,29 +497,33 @@ def packet_units(f):
     return unit, span
 
 
-def pump(rx, ack, echo=None):
-    """Drain the camera's frames. Returns (frames seen, ack pointer).
+def pump(socks, rx_state, echo=None):
+    """Drain every receive socket into one bitmap. Returns (frames seen, ack).
 
     Any frame from the camera counts as "heard", including its 96-byte status
-    replies; only video packets move the acknowledgement pointer.
+    replies; only video packets set bits in the bitmap. Merging several dongles
+    here is the point: a unit one dongle missed is usually heard by the other,
+    and a hole that is filled lets the in-order cursor move on.
     """
     n = 0
-    while True:
-        try:
-            pkt = rx.recv(4096)
-        except (BlockingIOError, OSError):
-            return n, ack
-        f, _, _ = radiotap_parse(pkt)
-        if f is None or len(f) < 24 or f[16:22] != b'BK7231':
-            continue
-        n += 1
-        if len(f) == 96 and echo is not None:
-            # body +53 of the camera's status is what the monitor echoes at +41
-            echo[0] = f[24 + 53]
-        if len(f) >= 24 + 512:
-            u = packet_units(f)
-            if u is not None:
-                ack = ack_packet(ack, u[0], u[1])
+    for sock in (socks if isinstance(socks, (list, tuple)) else [socks]):
+        while True:
+            try:
+                pkt = sock.recv(4096)
+            except (BlockingIOError, OSError):
+                break
+            f, _, _ = radiotap_parse(pkt)
+            if f is None or len(f) < 24 or f[16:22] != b'BK7231':
+                continue
+            n += 1
+            if len(f) == 96 and echo is not None:
+                # body +53 of the camera's status is what the monitor echoes at +41
+                echo[0] = f[24 + 53]
+            if len(f) >= 24 + 512:
+                u = packet_units(f)
+                if u is not None:
+                    rx_state.accept(u[0], u[1])
+    return n, rx_state.ack()
 
 
 def send_discovery(tx, iface, tmap, slot, cnt, us, token):
@@ -528,6 +567,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     token = 0xfffe0000 if fresh else int.from_bytes(base[24 + 32:24 + 36], 'little')
     n = 0xa0 if fresh else base[10]
     echo = [0 if fresh else base[24 + 41]]
+    rx_state = Received()
     ack = None
     phase = 'search'
     phase_at = time.monotonic()
@@ -545,7 +585,7 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
         us = (us + int(dt * 1e6)) & 0xffffffff
         token = (token - int(dt * 1e6)) & 0xffffffff
 
-        seen, ack = pump(rx, ack, echo)
+        seen, ack = pump(rx, rx_state, echo)
         if seen:
             quiet_since = now
         if phase == 'linked' and now - quiet_since > 2.0:
@@ -609,7 +649,7 @@ def cmd_link(a):
     if cts is None:
         cts = struct.pack('<BBH', 0xc4, 0x00, 354) + b'\x24' + cam[1:]
     tx = open_tx(a.iface)
-    rx = open_rx(a.rx or a.iface)
+    rx = open_rx_all(a.iface, [a.rx])
     print('emulating the monitor for %s (templates from %s)' % (addr(cam), a.pcap), flush=True)
     link_loop(tx, rx, a.iface, tmap, cts, a.seconds, a.interval, fresh=False)
 
