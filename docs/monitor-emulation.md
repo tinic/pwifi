@@ -380,10 +380,39 @@ It made no difference to the stall. What the last run did show is the shape of t
 Constant retransmission of the entire window means the camera is effectively not seeing the
 acknowledgement at all — not that it disagrees with it. The control block is copied into `+0x37c`
 only when the poll's **type high-nibble changes**, so a stream of polls that all look alike to that
-test could leave the camera reading a stale block (or a consumed, zeroed one) for ever, which is
-exactly what a fixed-window retransmission looks like. The question to answer before more code:
-which byte of the 148-byte poll is the type that test reads, and whether the real monitor toggles it
-on purpose to force the block to refresh.
+test leaves the camera reading a stale block (and, after `FUN_a00b8398` zeroes the ack word, a
+consumed one) for ever, which is exactly what a fixed-window retransmission looks like. That
+diagnosis is correct, and the capture identifies the field.
+
+## The refresh trigger is `addr2[0]`, not a body byte
+
+The type the firmware tests is `*(u16 *)(param_2 + 0xe)`, where `param_2` is the **radio's RX
+descriptor**, not the air frame — the magic `0x99 0x9b`, pair id, slot, type and session in
+`param_2`'s first 20 bytes are synthesised by the radio from the received frame (they are not on
+air; the air frame carries none of them). The air payload begins at `param_2 + 0x14`, which is why
+the control-block offsets line up with the body while the "type" does not appear in the body at all.
+
+Reading the 28,413 monitor frames in the ch14 capture resolves what the radio builds that type from:
+
+- `addr2[1]` is `0xa0` in **every** monitor frame — that is the type's high byte, and it is why the
+  firmware's `(type & 0xff00) == 0xa000` test passes.
+- `addr2[0]` uses only its **high nibble**, and it **steps `0x00 → 0x10 → 0x20 → … → 0xf0 → 0x00`**,
+  holding each value for ~14 frames. The pair id (`addr2[2:6]`) is constant within a stream.
+- Nothing in the body varies except the counter, timer, token, echo and the two ack words — exactly
+  as the emulator already found.
+
+So the radio's type word is `{addr2[0], addr2[1]}` = `0xa0nn`, and the firmware's refresh test
+`(type & 0xf0)` is **`addr2[0]`'s high nibble** — the one field the real monitor deliberately steps.
+Each step makes the camera re-copy the control block and read a fresh acknowledgement. The field is
+in the 802.11 header (`addr2`, the monitor's source MAC), which is why it never showed up in a search
+of the body.
+
+**The fix is to step `addr2[0]`'s high nibble on the emitted polls** (`0x00, 0x10, … 0xf0`, wrapping),
+keeping `addr2[1] = 0xa0` and the pair id unchanged. A fixed-template emulator holds the whole source
+MAC constant, so the block refreshes once at link-up and the ack goes stale — the frozen window.
+Changing the nibble every poll (or every few) makes the camera latch each new ack; the real monitor
+changes it about every 14 frames and sustains video, so the exact cadence is not critical, only that
+it changes.
 
 ## Running it
 
@@ -439,13 +468,15 @@ and makes the receiver independent of a device that is only there to acknowledge
   bitmap merged across both dongles** (first hole `| 0x8000`, and the top of the contiguous run),
   and keep receive loss low enough that retransmissions fill holes. This removes the dependence on a
   complete recording.
-- **Sustain past the first key frame — send the selective-ack bitmap.** The camera's transmit
-  scheduler (`FUN_a00b8398`, readable app code) reads a cumulative ack **and a 36-byte SACK bitmap**
-  from the control block (body `+48…83`); it resends every unit whose bit is clear and advances past
-  the ones set. The emulator sends that bitmap as zeros, so the camera retransmits the whole window
-  forever, the in-flight backlog reaches 801 units, the buffer locks and resets. Fix: fill body
-  `+48…83` from the per-unit received bitmap each poll (bit 0 = unit `floor(ack/8)*8`, set = received).
-  See "The transmit scheduler and the real acknowledgement". The `gf622a37` radio blob is not needed.
+- **Sustain past the first key frame — step `addr2[0]` so the ack is read.** Two things gate this,
+  both in readable code and both now identified. (1) The transmit scheduler (`FUN_a00b8398`) reads a
+  cumulative ack **and a 36-byte SACK bitmap** from the control block (body `+48…83`) — done. (2) The
+  control block (ack included) is only re-copied into `+0x37c` when the poll's type high-nibble
+  changes, and that type is the radio's view of **`addr2[0]`** (the monitor's source MAC byte 0),
+  whose high nibble the real monitor steps `0x00…0xf0`. A fixed-template emulator holds it constant,
+  so the camera reads the ack once and then sees a stale/zeroed block — the frozen window. Fix: step
+  `addr2[0]`'s high nibble on emitted polls (keep `addr2[1] = 0xa0`, pair id fixed). See "The refresh
+  trigger is `addr2[0]`". The `gf622a37` radio blob is not needed.
 - **Reduce the loss.** 611 units were lost in 40 s on one dongle, which costs frames and key frames.
   The usual levers apply: a second dongle merged in, a better antenna, a shorter distance.
 - **Make re-linking automatic.** Today the sync point is tied to the recording; a run that starts
