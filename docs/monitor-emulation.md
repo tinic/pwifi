@@ -190,20 +190,21 @@ on the camera's transmit side, which is not in the receiver code this section de
 
 ## What the firmware's transmitter does — and where it isn't
 
-The one-key-frame runs sent us into the camera's **send** side. The important structural fact that
-came out of it: the camera is a two-chip device, and the air scheduling is **not** in the image we
-can read.
+The one-key-frame runs sent us into the camera's **send** side. The camera is a two-chip device:
 
-- The **Fullhan SoC app** (the `0xA005C000` image) runs the H.265 encoder and the *link control*
-  state machine. It decides **when to ask for a key frame** and keeps the link state, but it does not
-  put frames on the air itself.
-- The **BK7231 radio** runs the 802.11 slave MAC. The app hands it encoded video and reads received
-  packets over an SPI/host-command interface (`func_0xa003e274` builds a request, `func_0xa00383a8`
-  submits it; the depth of the radio's buffer is the "`bk7231_slave_buffer_deep %d> 32`" log, capped
-  at 8 descriptors of `0x98` bytes drained through `FUN_a00b4cc0`). **The per-frame air scheduler —
-  which queued unit may go out in a granted reply window, and how ring space is freed against the
-  consumed cursor — lives in the radio firmware, not here.** That is consistent with the camera being
-  a pure slave: its MAC is in the radio chip.
+- The **Fullhan SoC app** (the `0xA005C000` image) runs the H.265 encoder, the *link control* state
+  machine, **and — this turned out to be the whole answer — the per-frame transmit scheduler**
+  (`FUN_a00b8398`, see "The transmit scheduler" below). It decides which units go out and how the
+  send window advances against the monitor's acknowledgement.
+- The **BK7231 radio** runs the 802.11 slave MAC and the actual on-air timing. The app hands it a
+  ring of ready descriptors (`func_0xa003e274` builds a request, `func_0xa00383a8` submits it; the
+  "`bk7231_slave_buffer_deep %d> 32`" log; descriptors of `0x98` bytes drained through
+  `FUN_a00b4cc0`). The radio transmits whatever the app's scheduler queued — it does **not** decide
+  which units to send.
+
+An earlier version of this note put the scheduler in the radio blob. That was wrong: it is
+`FUN_a00b8398` in the readable app image, and it is what gates sustained video. See "The transmit
+scheduler and the real acknowledgement" below.
 
 What the app side *does* show, and it maps straight onto the symptom:
 
@@ -233,8 +234,8 @@ The practical consequence for the emulator (still Antigravity's code to change, 
 the real monitor's whole `0x154`-byte control block on every poll**, not a static template — in
 particular keep `+0x24` at the linked value and set `+0x22` bit `0x20` so the camera keeps requesting
 I-frames. A field-by-field diff of the emulator's block against a capture of a real monitor poll is
-the fastest way to find what is being dropped. The continuous P-frame scheduling beneath that is in
-the radio firmware; decompiling it means cracking the `gf622a37` radio blob, which is separate work.
+the fastest way to find what is being dropped. But the control block is **not** where sustained video
+is gated — that is the transmit scheduler, below.
 
 ## Where the transmitter findings meet the wire
 
@@ -311,9 +312,55 @@ key frames once that bit is set — but it does not give sustained video, and th
 went down rather than up. The camera keeps retransmitting a small window either way.
 
 Two things this rules out: the camera is not purely request-driven (it produces P-frame headers
-without the bit), and the periodic-IDR path is not what gates the stream. That leaves the air
-scheduler and the continuous-stream control (`StartRecvPic`/`StopRecvPic`), which the firmware note
-already places in the media library rather than in the code that has been read.
+without the bit), and the periodic-IDR path is not what gates the stream. The measurement also gave
+the decisive clue — "the camera keeps retransmitting a small window" is a sender whose window will
+not advance, which pointed straight at the scheduler below.
+
+## The transmit scheduler and the real acknowledgement
+
+The scheduler is `FUN_a00b8398`, in the readable app image — not the radio blob. It runs about once
+per poll cycle, and it reads the monitor's acknowledgement out of the same control block the poll
+delivers (`+0x37c`). The acknowledgement is **not a single number — it is a cumulative ack plus a
+selective-ack (SACK) bitmap:**
+
+| In the block (`+0x37c + …`) | In the emulator's "body" (`= block − 8`) | What it is |
+|---|---|---|
+| `+0x34` (16-bit) | **body `+44`** | cumulative ack: `& 0xc000` must equal `0x8000`; the acked unit is `& 0x7ff` |
+| `+0x36` (16-bit) | body `+46` | second ack word |
+| `+0x38 … +0x5b` (36 bytes) | **body `+48 … +83`** | **a 288-bit selective-ack bitmap**: bit set = "I already have this unit" |
+
+What the scheduler does with it:
+
+1. Copies those 40 bytes, then **zeroes `+0x34`** — the ack is consumed once, so the monitor has to
+   send it every poll.
+2. Computes the in-flight backlog `+0x928 = (tx_head +0x91c − ack + 1) & 0x7ff`.
+3. **Flow-control on the backlog** — this is the stop:
+   - backlog **≥ 0x321 (801)** → **lock** the buffer (`+0x964 = 1`, ISP pause `FUN_a01047bc`, logs
+     `Buff deep %d lock`) and stop feeding the radio;
+   - locked for **> 3 s** → logs `buffer need reset` and returns `0xff` (resets the buffer);
+   - backlog **< 200** while locked → unlock, request an IDR, resume (`Buff deep %d Unlock`);
+   - a separate **10 s with no FPS → reboot** watchdog (`NO FPS over 10 sec timeout, reboot`).
+4. Otherwise it walks units from the cumulative ack up to `tx_head`, and for each unit **consults the
+   SACK bitmap: if the bit is set it skips the unit, if clear it (re)transmits it** via `FUN_a00b8250`
+   (which DMAs the encoded unit from `+0x8a8 + unit*0x200` into the radio descriptor ring), up to 65
+   units or ~30 KB per cycle.
+
+**This is the whole stall, and it is a one-field omission in the emulator.** The emulator sends the
+cumulative ack word (body `+44`) but leaves the SACK bitmap (body `+48…83`) zero. With an all-zero
+bitmap every unit beyond the cumulative point looks un-received, so the camera **retransmits the
+whole window every cycle and never advances** — exactly the "same small window" that was measured —
+while the backlog climbs to 801, the buffer locks, and after 3 s it resets. That is why the camera
+delivers about one key frame and stops while still answering polls.
+
+What the emulator must do (still Antigravity's code, not ours): **fill body `+48…83` with the
+received-unit bitmap every poll.** The bitmap is byte-aligned to the cumulative ack: bit 0 is unit
+`floor(ack/8)*8`, bit *k* is that unit plus *k*, a set bit meaning "received". The emulator already
+keeps exactly this information — it is the per-unit received bitmap from the receiver model, just
+not currently copied onto the wire. With it in place the camera skips what the emulator has, resends
+only true holes, drains the backlog, and should sustain video without locking. The cumulative ack
+(body `+44`, `0x8000 | first-hole`) stays as it is.
+
+This is all in readable code; the `gf622a37` radio blob is **not** needed for sustained video.
 
 ## Running it
 
@@ -369,12 +416,13 @@ and makes the receiver independent of a device that is only there to acknowledge
   bitmap merged across both dongles** (first hole `| 0x8000`, and the top of the contiguous run),
   and keep receive loss low enough that retransmissions fill holes. This removes the dependence on a
   complete recording.
-- **Sustain past the first key frame.** With the bitmap ack in place and no holes, the camera still
-  sends one key frame and stops. That gate is on the camera's transmit side (see "What the firmware's
-  transmitter does"): the app emits exactly one IDR on link-up and only re-requests more while the
-  monitor's control block asks it to. Next step is to replay the real monitor's full `0x154`-byte
-  control block on every poll (keep `+0x24` linked, set `+0x22` bit `0x20`) and diff it against a
-  capture; the per-frame air scheduler itself sits in the BK7231 radio firmware.
+- **Sustain past the first key frame — send the selective-ack bitmap.** The camera's transmit
+  scheduler (`FUN_a00b8398`, readable app code) reads a cumulative ack **and a 36-byte SACK bitmap**
+  from the control block (body `+48…83`); it resends every unit whose bit is clear and advances past
+  the ones set. The emulator sends that bitmap as zeros, so the camera retransmits the whole window
+  forever, the in-flight backlog reaches 801 units, the buffer locks and resets. Fix: fill body
+  `+48…83` from the per-unit received bitmap each poll (bit 0 = unit `floor(ack/8)*8`, set = received).
+  See "The transmit scheduler and the real acknowledgement". The `gf622a37` radio blob is not needed.
 - **Reduce the loss.** 611 units were lost in 40 s on one dongle, which costs frames and key frames.
   The usual levers apply: a second dongle merged in, a better antenna, a shorter distance.
 - **Make re-linking automatic.** Today the sync point is tied to the recording; a run that starts
