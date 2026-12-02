@@ -6,30 +6,14 @@ the monitor (addr3 MR6612) sends into per-camera reply windows. This tool sends
 those polls, and the CTS that grants each window, so a camera links and starts
 streaming with its original monitor switched off.
 
-THIS TRANSMITS. Channel 14 is only licence-exempt in Japan, and an emulator
-collides with a real monitor, so use it only with the vendor screen off and only
-where you are allowed to transmit. Research tool: it is not part of the receiver.
+    # replay what a real monitor did at power-on (safest first test)
+    sudo python3 emulate_monitor.py --iface wlan1 --pcap ~/startcap/ch14.pcap replay --from 19.0 --to 25.0
 
-Modes:
-
-    # watch what the camera answers, without transmitting
+    # just watch what the camera answers (no transmitting)
     sudo python3 emulate_monitor.py --iface wlan1 listen --seconds 10
 
-    # resend a recorded monitor power-on (the safest first test)
-    sudo python3 emulate_monitor.py --iface wlan1 --pcap capture.pcap replay --from 0 --to 6
-
-    # same, then keep the camera polled and acknowledged (needs ~/startcap/ch14.pcap
-    # for the frame templates, and the camera's addr1)
-    sudo python3 emulate_monitor.py --iface wlan1 --pcap capture.pcap replay \
-         --from 0 --to 6 --stream 60 --camera aa:bb:cc:dd:ee:ff --rx wlan3
-
-    # search, link and keep alive, reacting to the camera instead of a script
-    sudo python3 emulate_monitor.py --iface wlan1 --pcap capture.pcap link \
-         --camera aa:bb:cc:dd:ee:ff --rx wlan3 --seconds 120
-
 Frames are injected as radiotap + 802.11 through a mac80211 monitor interface
-that is already up on 2484 MHz. Needs root. The camera's per-camera addr1 and
-pair ID come from a capture of a working link; keep those captures private.
+that is already up on 2484 MHz. Needs root.
 """
 import argparse
 import os
@@ -247,8 +231,20 @@ def stream(tx, rx, iface, base, cts, seconds, interval, rate):
         sent, seconds, sent / seconds, addr(cam), 'none' if ack is None else ack), flush=True)
 
 
+def first_camera_frame_time(path):
+    """When did the camera first answer in this recording?"""
+    t0 = None
+    for t, f, _ in pcap_frames(path):
+        if t0 is None:
+            t0 = t
+        if len(f) >= 24 and f[16:22] == b'BK7231':
+            return t - t0
+    return None
+
+
 def cmd_replay(a):
     tx = open_tx(a.iface)
+    rx = open_rx(a.rx or a.iface) if (a.sync or a.stream) else None
     if a.pause:
         print('staying silent for %.0f s so the camera drops any stale link' % a.pause, flush=True)
         time.sleep(a.pause)
@@ -270,16 +266,54 @@ def cmd_replay(a):
             frames.append((rel, f, rate))
     if not frames:
         sys.exit('no monitor/CTS frames in %.1f-%.1f s' % (a.from_, a.to))
-    print('replaying %d frames over %.2f s' % (len(frames), frames[-1][0] - frames[0][0]), flush=True)
+    reply_at = first_camera_frame_time(a.pcap)
+    print('replaying %d frames over %.2f s (camera first answered at %s s)' % (
+        len(frames), frames[-1][0] - frames[0][0],
+        'n/a' if reply_at is None else '%.3f' % reply_at), flush=True)
     base = frames[0][0]
     t_wall = time.monotonic() + 0.1
+    shift = 0.0
+    synced = not (a.sync and reply_at is not None)
     last_mon = {}
     last_cts = None
+    search_tmpl = None
     for rel, f, rate in frames:
-        wait_until(t_wall + rel - base)
+        if not synced and rel >= reply_at:
+            # The monitor only steps to "heard" once the camera answers. Keep
+            # polling while we wait, like the monitor does, or the camera has
+            # nothing to answer.
+            deadline = time.monotonic() + 20
+            got = 0
+            cnt = us = None
+            while time.monotonic() < deadline:
+                if search_tmpl is not None:
+                    tf, trate = search_tmpl
+                    send(tx, a.iface, patch_poll(tf, 0 if cnt is None else cnt, None,
+                                                 tf[10], 0 if us is None else us, 0, tf[24 + 4] & 0x0f), trate)
+                    cnt = 0 if cnt is None else cnt + 1
+                    us = 0 if us is None else us + 14000
+                n, _ = pump(rx, None)
+                got += n
+                if got:
+                    break
+                time.sleep(0.014)
+            shift = time.monotonic() - (t_wall + rel - base)
+            synced = True
+            print('camera %s, resuming (waited %.2f s)' % (
+                'answered in step' if got else 'did not answer', shift), flush=True)
+        wait_until(t_wall + shift + rel - base)
+        if a.fresh and len(f) >= 148 and f[16:22] == b'MR6612':
+            # a monitor that has just powered on: its us token starts at the top
+            # of the range and falls. Replaying recorded tokens looks like a
+            # session the camera has already seen.
+            g = bytearray(f)
+            struct.pack_into('<I', g, 24 + 32, (0xffffffff - int((rel - base) * 1e6)) & 0xffffffff)
+            f = bytes(g)
         send(tx, a.iface, f, rate)
         if len(f) >= 148 and f[16:22] == b'MR6612':
             last_mon[f[4:10]] = (f, rate)
+            if f[24 + 28] == 0:
+                search_tmpl = (f, rate)
         elif f[0] == 0xc4:
             last_cts = f
         if a.verbose:
@@ -291,7 +325,6 @@ def cmd_replay(a):
             base, rate = last_mon[cam]
         else:
             base, rate = frames[-1][1], frames[-1][2]
-        rx = open_rx(a.rx or a.iface)
         stream(tx, rx, a.iface, base, last_cts, a.stream, a.interval, rate)
 
 
@@ -342,7 +375,11 @@ def packet_units(f):
 
 
 def pump(rx, ack):
-    """Drain the camera's frames. Returns (frames seen, ack pointer)."""
+    """Drain the camera's frames. Returns (frames seen, ack pointer).
+
+    Any frame from the camera counts as "heard", including its 96-byte status
+    replies; only video packets move the acknowledgement pointer.
+    """
     n = 0
     while True:
         try:
@@ -350,13 +387,14 @@ def pump(rx, ack):
         except (BlockingIOError, OSError):
             return n, ack
         f, _, _ = radiotap_parse(pkt)
-        if f is None or len(f) < 24 + 512 or f[16:22] != b'BK7231':
+        if f is None or len(f) < 24 or f[16:22] != b'BK7231':
             continue
         n += 1
-        u = packet_units(f)
-        if u is not None:
-            end = (u[0] + u[1]) % 2048
-            ack = end if ack is None else advance_ack(ack, end)
+        if len(f) >= 24 + 512:
+            u = packet_units(f)
+            if u is not None:
+                end = (u[0] + u[1]) % 2048
+                ack = end if ack is None else advance_ack(ack, end)
 
 
 def send_discovery(tx, iface, tmap, slot, cnt, us, token):
@@ -535,6 +573,10 @@ def main():
     p.add_argument('--interval', type=float, default=0.0075)
     p.add_argument('--rx', default=None, help='interface to hear the camera on (default: the TX one)')
     p.add_argument('--pause', type=float, default=0.0, help='seconds of silence before replaying')
+    p.add_argument('--fresh', action='store_true',
+                   help='start a new session: rewrite the us token as a just-powered-on monitor would')
+    p.add_argument('--sync', action='store_true',
+                   help='hold the replay at the recorded first camera reply until the camera really answers')
     p.add_argument('-v', '--verbose', action='store_true')
     p.set_defaults(func=cmd_replay)
 
