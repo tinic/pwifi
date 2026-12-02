@@ -249,9 +249,48 @@ they are worth recording before anyone chases it further:
   derived one both carry `+44 = 0x8000`, `+46 = 0` at link time, and a captured comparison of the
   emulator's own transmissions found no other differences.
 
-So the block the camera copies to `+0x37c` is not simply a poll frame, and an emulator cannot set
-the I-frame enable bit (`+0x22` bit `0x20`) until the mapping is known: which source buffer, which
-length, and where in the 148-byte poll (or which other message) the block's bytes come from.
+### The copy, from the firmware — and why 148 bytes is not a contradiction
+
+The copy is a single line in `FUN_a00b4cc0`, in the status/poll branch (`type & 0xff00 == 0xa000`):
+
+```c
+// dst = the pointer stored at +0x37c; src = frame + 0x14; len = 0x154
+memcpy(*(void **)(param_1 + 0x37c), param_2 + 0x14, 0x154);
+```
+
+Two things make the 148-vs-340 paradox disappear:
+
+- **`0x154` is the size of the destination struct, not of the frame.** `+0x37c` holds a pointer to a
+  pre-allocated 340-byte block; the copy always moves 340 bytes into it. The air frame supplies only
+  its leading bytes and the camera over-reads the tail into stale memory. That is harmless because
+  **every field the camera actually uses lives in the first ~60 bytes of the block** — `+0x18`,
+  `+0x20`, `+0x22`, `+0x24`, `+0x26`, `+0x28` — which are all well inside a 148-byte frame.
+- **The block is refreshed only when the poll's type high-nibble changes** (`*(+0x9a9) != (type &
+  0xf0)`), not every poll. Once a frame with `+0x22` bit `0x20` set has been copied in, the bit
+  persists in the block until the next type-nibble change copies over it. The per-poll timing fields
+  (`+0x26`/`+0x28`) are read straight from each frame separately.
+
+So the mapping is a straight copy with a fixed offset: **block byte `N` = frame byte `0x14 + N`**
+(the frame being the pWiFi payload that starts `0x99 0x9b`). Therefore:
+
+| Block field | Frame offset | |
+|---|---|---|
+| `+0x24` (link state, `== 3` when linked) | frame `+0x38` | |
+| `+0x22` (bit `0x20` = periodic-IDR enable) | frame `+0x36` | |
+
+**This confirms the emulator's own mapping guess.** The byte that reads `3` when linked was found
+empirically at "body `+28`"; the firmware says that byte is block `+0x24` = frame `+0x38`. That puts
+`body + 0` at frame `+0x1c`, i.e. `body = block - 8` — so block `+0x22` is **body `+26`**, exactly as
+guessed. The experiment (set body `+26` bit `0x20` in the emitted polls) is the right one and is no
+longer blind: that byte is a real on-air byte and the firmware reads it as the I-frame-enable bit.
+
+One caveat on what to expect. `+0x22` bit `0x20` gates only the **periodic I-frame re-request**
+(`FUN_a00b5248`'s ~1 s timer → `FUN_a00b50fc` → `FH_VENC_RequestIDR`). If the encoder is request-
+driven, setting it should turn "one key frame ever" into "a key frame about once a second" — which
+would still prove the camera can be driven past the first frame from the emulator. Smooth 30 fps of
+P-frames between those IDRs is a separate question that belongs to the radio-side scheduler, since
+the `StartRecvPic`/`StopRecvPic` continuous-stream control is in the media library and is referenced
+by `MOVW`/`MOVT` immediates (no literal-pool pointer to chase), not yet traced.
 
 ## Running it
 
