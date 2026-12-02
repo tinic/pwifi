@@ -495,6 +495,21 @@ def send_discovery(tx, iface, tmap, slot, cnt, us, token):
         time.sleep(0.0005)
 
 
+def send_burst(tx, iface, tmpl, slot, cnt, n, us, token):
+    """One search/heard burst: copies with descending countdowns, alternating rates.
+
+    The monitor sends these back to back, one every ~7 ms, so a camera that
+    wakes up mid-burst still knows when its reply window opens.
+    """
+    for i, cd in enumerate(SEARCH_COUNTDOWNS):
+        f2 = bytearray(patch_poll(tmpl, cnt, cd, n, us, token, slot))
+        f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
+        send(tx, iface, bytes(f2), RATE_CCK if i % 2 == 0 else RATE_OFDM)
+        n = (n + 0x10) & 0xff              # the frame counter advances per copy
+        time.sleep(0.0005)
+    return n
+
+
 def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
     """Follow the camera through searching -> heard -> linked, like a real monitor.
 
@@ -540,36 +555,26 @@ def link_loop(tx, rx, iface, tmap, cts, seconds, interval, fresh=True):
 
         if phase == 'search':
             tmpl, rate = tmap.get('search', tmap['linked'])
-            # The monitor sends each search poll as a burst of copies whose
-            # reply-window countdowns run down, so a camera that wakes up mid
-            # burst still knows when to answer. One copy per cycle is not enough
-            # for the camera to set up its side of the stream.
-            for i, cd in enumerate(SEARCH_COUNTDOWNS):
-                f2 = bytearray(patch_poll(tmpl, cnt, cd, n, us, token, slot))
-                f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
-                # the monitor alternates a CCK and an OFDM rate between copies
-                send(tx, iface, bytes(f2), RATE_CCK if i % 2 == 0 else RATE_OFDM)
-                sent += 1
-                n = (n + 0x10) & 0xff      # the frame counter advances per copy
-                time.sleep(0.0005)
+            n = send_burst(tx, iface, tmpl, slot, cnt, n, us, token)
+            sent += len(SEARCH_COUNTDOWNS)
             if seen:
+                # The monitor answers a reply within about 4 ms and keeps the
+                # burst rhythm going, so the heard burst goes out at once rather
+                # than on the next turn of the loop.
+                tmpl, rate = tmap.get('heard', tmap['linked'])
+                n = send_burst(tx, iface, tmpl, slot, cnt, n, us, token)
+                sent += len(SEARCH_COUNTDOWNS)
                 phase, phase_at = 'heard', now
                 print('%s camera answered, marking it heard' % time.strftime('%H:%M:%S'), flush=True)
-            period = 0.056
+            period = 0.0073
         elif phase == 'heard':
             tmpl, rate = tmap.get('heard', tmap['linked'])
-            for i, cd in enumerate(SEARCH_COUNTDOWNS):
-                f2 = bytearray(patch_poll(tmpl, cnt, cd, n, us, token, slot))
-                f2[2:4] = struct.pack('<H', 0x013a if i % 2 == 0 else 0x003c)
-                # the monitor alternates a CCK and an OFDM rate between copies
-                send(tx, iface, bytes(f2), RATE_CCK if i % 2 == 0 else RATE_OFDM)
-                sent += 1
-                n = (n + 0x10) & 0xff      # the frame counter advances per copy
-                time.sleep(0.0005)
-            if now - phase_at > 0.06:
+            n = send_burst(tx, iface, tmpl, slot, cnt, n, us, token)
+            sent += len(SEARCH_COUNTDOWNS)
+            if now - phase_at > 0.05:
                 phase, phase_at = 'linked', now
                 print('%s linked, polling and acking' % time.strftime('%H:%M:%S'), flush=True)
-            period = 0.056
+            period = 0.0073
         else:
             tmpl, rate = tmap['linked']
             for countdown in (712, 800):

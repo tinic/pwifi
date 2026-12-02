@@ -217,7 +217,7 @@ The broadcast discovery frames that start a session use addr1 `01:00:00:00:00:00
 ### Timing
 
 - **Two copies per poll.** Once linked, the 712 µs copy goes out first, the 800 µs copy about 0.6 ms later. They share the +0 counter and the `n` nibble. In a search burst the copies alternate between 5.5 Mb/s CCK (radiotap rate 11) and 6 Mb/s OFDM (rate 12), which is why the gaps alternate between about 0.57 and 0.37 ms.
-- **Cadence.** A linked slot is polled every ~7 ms, two frames each: ~240 frames/s, which is what the original monitor does. While searching, the four slots go round-robin, one slot every 14 ms.
+- **Cadence.** A linked slot is polled every ~7 ms, two frames each: ~240 frames/s, which is what the original monitor does. While searching, it sends a whole 14-copy burst every ~7 ms — a burst takes about 7 ms, then there is a short gap before the next — and it answers a camera's reply with a heard burst within about 4 ms.
 - **CTS before the reply window.** About 1 ms after the 800 µs copy the monitor sends a CTS to the camera, with a duration of roughly 354 µs, which reserves the medium for the reply. In the one capture available its address was the camera's addr1 with the lowest bit of the first octet cleared (e.g. `…:24` for a `…:25` addr1); whether that clearing is intentional is not known.
 
 ### What the camera answers with
