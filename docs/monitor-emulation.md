@@ -236,6 +236,23 @@ I-frames. A field-by-field diff of the emulator's block against a capture of a r
 the fastest way to find what is being dropped. The continuous P-frame scheduling beneath that is in
 the radio firmware; decompiling it means cracking the `gf622a37` radio blob, which is separate work.
 
+## Where the transmitter findings meet the wire
+
+Two facts from the captures constrain how the camera's `0x154`-byte control block can be filled, and
+they are worth recording before anyone chases it further:
+
+- **The monitor only ever sends 148-byte frames.** Across a 127 s capture, 28413 frames carry
+  `MR6612` in addr3 and every one of them is exactly 148 bytes; there is no larger or smaller
+  monitor frame to carry a 340-byte block.
+- **The emulator's derived polls are byte-equivalent to the monitor's**, apart from the live fields
+  (`+0` counter, `+20..22` µs timer, `+32..34` token). In particular a real search frame and the
+  derived one both carry `+44 = 0x8000`, `+46 = 0` at link time, and a captured comparison of the
+  emulator's own transmissions found no other differences.
+
+So the block the camera copies to `+0x37c` is not simply a poll frame, and an emulator cannot set
+the I-frame enable bit (`+0x22` bit `0x20`) until the mapping is known: which source buffer, which
+length, and where in the 148-byte poll (or which other message) the block's bytes come from.
+
 ## Running it
 
 The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
