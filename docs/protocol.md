@@ -171,7 +171,7 @@ The monitor runs the link; the camera only answers. Read from captures in which 
 **The camera's status frames mirror the handshake.**
 - Body +4 echoes the monitor's down-counter.
 - Bytes +14 and +15 step from `01 00` to `03 01`, then `03 03`.
-- Byte +13 was `02` after a long silence and `09` otherwise; its meaning is unknown.
+- Byte +13 is the camera's transmit-rate index (see "Camera status fields" below).
 
 ## Emulating the monitor
 
@@ -242,7 +242,25 @@ These are not needed to get video, but they are useful for anyone going further.
 - the magic `78 56 34 12`;
 - the current video frame number (u8);
 - a 24-bit µs timestamp;
-- the firmware version string `V0.33-250220`.
+- the firmware version string `V0.33-250220`;
+- the battery level and a solar flag (below).
+
+### Camera status fields
+
+Read from the camera firmware, which builds the whole body in one function, and checked against two captures. Body offsets:
+
+| Offset | Meaning |
+|---|---|
+| +2 | `01` while the solar panel reports sun (`SUN` in the firmware's debug output) |
+| +4 | u32: echo of the monitor's down-counter (poll body +32) |
+| +13 | index into the camera's transmit-rate table (`DSSS_1M`, …); mostly `09` |
+| +14, +15 | link states, `01 00` → `03 01` → `03 03` |
+| +48 | magic `78 56 34 12` |
+| +53 | echoed by the monitor at poll body +41 |
+| +58..+70 | firmware version, NUL-padded |
+| +71 | **battery level**: `0` low … `3` full; `ff` until the camera has measured it |
+
+**Battery.** The camera reads its battery through an ADC but sends only the level, never the raw value. The firmware maps the reading to a level with some hysteresis: about 1280 and up is 3, 1200–1279 is 2, 1165–1199 is 1, 1135–1164 is 0, and below 1135 is 0 plus a "low bat" warning and a timer. The ADC-to-volt scale is not in the firmware. In both captures the level is `2` and the solar flag `0` throughout, so the level has not yet been seen to change on air.
 
 **Monitor status (Mgmt subtype 11, 124-byte body)**:
 - a frame counter, a µs up-counter and a down-counter;

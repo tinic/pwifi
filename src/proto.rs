@@ -218,8 +218,68 @@ impl FrameHeader {
 
 /// Total length of a camera status frame (header included, FCS stripped).
 pub const CAMERA_STATUS_LEN: usize = 96;
+/// addr2 role byte of a camera status frame.
+pub const ROLE_CAMERA_STATUS: u8 = 0x90;
+
+// Body offsets. The camera firmware builds this body in one block (FUN_a00b7798
+// in the 0xA005C000 app image); the names below follow what it copies where.
+
+/// 1 while the solar panel reports sun ("SUN" in the firmware's debug line).
+pub const CAMERA_STATUS_SOLAR: usize = 2;
+/// Index into the camera's transmit-rate table (`DSSS_1M`, ...).
+pub const CAMERA_STATUS_TX_RATE: usize = 13;
 /// Body offset of the byte the monitor echoes back at poll body +41.
 pub const CAMERA_STATUS_ECHO: usize = 53;
+pub const CAMERA_STATUS_MAGIC: Range<usize> = 48..52;
+pub const CAMERA_STATUS_MAGIC_VALUE: [u8; 4] = [0x78, 0x56, 0x34, 0x12];
+/// NUL-padded firmware version, e.g. `V0.33-250220`.
+pub const CAMERA_STATUS_FIRMWARE: Range<usize> = 58..71;
+/// Battery level 0..=3 ("BAT_LV"); `0xff` until the camera has classified it.
+pub const CAMERA_STATUS_BATTERY: usize = 71;
+
+/// Highest battery level the camera reports (full).
+pub const BATTERY_LEVEL_MAX: u8 = 3;
+
+/// What a camera reports about itself in its status frames.
+///
+/// The camera reads its battery through an ADC and sends only a 0..=3 level,
+/// never the raw value. From the firmware (FUN_a00b5530, with some hysteresis):
+/// ADC >= 1280 is level 3, 1200..1279 level 2, 1165..1199 level 1, 1135..1164
+/// level 0, and below 1135 is level 0 plus a "low bat" warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraStatus {
+    /// 0 (low) ..= `BATTERY_LEVEL_MAX` (full); `None` while not yet known.
+    pub battery_level: Option<u8>,
+    pub solar: bool,
+    pub tx_rate: u8,
+    pub firmware: String,
+}
+
+impl CameraStatus {
+    /// Parse a camera status frame (FCS stripped or not).
+    pub fn parse(frame: &[u8]) -> Option<Self> {
+        if frame.len() < CAMERA_STATUS_LEN
+            || frame[0] != FC_DATA
+            || !is_camera(frame)
+            || frame[ADDR2_ROLE] != ROLE_CAMERA_STATUS
+        {
+            return None;
+        }
+        let body = &frame[DOT11_HDR_LEN..CAMERA_STATUS_LEN];
+        if body[CAMERA_STATUS_MAGIC] != CAMERA_STATUS_MAGIC_VALUE {
+            return None;
+        }
+        let level = body[CAMERA_STATUS_BATTERY];
+        let fw = &body[CAMERA_STATUS_FIRMWARE];
+        let fw_len = fw.iter().position(|&b| b == 0).unwrap_or(fw.len());
+        Some(Self {
+            battery_level: (level <= BATTERY_LEVEL_MAX).then_some(level),
+            solar: body[CAMERA_STATUS_SOLAR] != 0,
+            tx_rate: body[CAMERA_STATUS_TX_RATE],
+            firmware: String::from_utf8_lossy(&fw[..fw_len]).into_owned(),
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // HEVC NAL unit types the stream carries as separate frames
@@ -269,6 +329,42 @@ mod tests {
         assert!(VideoPacket::parse(&f).is_none());
         let f = video_frame(0, 1);
         assert!(VideoPacket::parse(&f[..f.len() - 1]).is_none());
+    }
+
+    fn status_frame(battery: u8, solar: u8) -> Vec<u8> {
+        let mut f = vec![0u8; CAMERA_STATUS_LEN];
+        f[0] = FC_DATA;
+        f[ADDR2_ROLE] = ROLE_CAMERA_STATUS;
+        f[ADDR3].copy_from_slice(CAMERA_TAG);
+        let b = DOT11_HDR_LEN;
+        f[b + CAMERA_STATUS_SOLAR] = solar;
+        f[b + CAMERA_STATUS_TX_RATE] = 9;
+        f[b + 48..b + 52].copy_from_slice(&CAMERA_STATUS_MAGIC_VALUE);
+        f[b + 58..b + 70].copy_from_slice(b"V0.33-250220");
+        f[b + CAMERA_STATUS_BATTERY] = battery;
+        f
+    }
+
+    #[test]
+    fn parses_camera_status() {
+        let s = CameraStatus::parse(&status_frame(2, 0)).unwrap();
+        assert_eq!(s.battery_level, Some(2));
+        assert!(!s.solar);
+        assert_eq!(s.tx_rate, 9);
+        assert_eq!(s.firmware, "V0.33-250220");
+
+        let s = CameraStatus::parse(&status_frame(0xff, 1)).unwrap();
+        assert_eq!(s.battery_level, None);
+        assert!(s.solar);
+
+        // Trailing FCS is fine; a video-role or short frame is not a status frame.
+        let mut f = status_frame(3, 0);
+        f.extend_from_slice(&[0; 4]);
+        assert_eq!(CameraStatus::parse(&f).unwrap().battery_level, Some(3));
+        let mut f = status_frame(3, 0);
+        f[ADDR2_ROLE] = 0x50;
+        assert!(CameraStatus::parse(&f).is_none());
+        assert!(CameraStatus::parse(&status_frame(3, 0)[..95]).is_none());
     }
 
     #[test]
