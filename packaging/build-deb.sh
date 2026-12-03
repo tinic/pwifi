@@ -98,10 +98,14 @@ set -e
 
 mkdir -p /var/lib/pwifi /var/lib/pwifi/recordings
 
-# If migrating from an older manual install that wrote /etc/systemd/system/pwifi.service
-# pointing at /opt/pwifi/pwifi, remove that override so /lib/systemd/system/pwifi.service is used.
-if [ -f /etc/systemd/system/pwifi.service ] && grep -q '/opt/pwifi/pwifi' /etc/systemd/system/pwifi.service 2>/dev/null; then
-    rm -f /etc/systemd/system/pwifi.service
+# If migrating from an older manual install that wrote /etc/systemd/system/pwifi.service,
+# remove it when it points at /opt/pwifi/pwifi or matches our packaged unit so
+# /lib/systemd/system/pwifi.service is not shadowed on future upgrades.
+if [ -f /etc/systemd/system/pwifi.service ]; then
+    if grep -q '/opt/pwifi/pwifi' /etc/systemd/system/pwifi.service 2>/dev/null \
+        || cmp -s /etc/systemd/system/pwifi.service /lib/systemd/system/pwifi.service 2>/dev/null; then
+        rm -f /etc/systemd/system/pwifi.service
+    fi
 fi
 
 if [ -d /run/systemd/system ]; then

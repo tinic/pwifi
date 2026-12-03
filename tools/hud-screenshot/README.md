@@ -26,6 +26,6 @@ Debian/Raspberry Pi OS: `sudo apt install chromium ffmpeg`.
 
 ## Dummy telemetry
 
-The stubbed status (camera label `Rear`, 20 fps, battery 2/3 + solar, −58 dBm,
+The stubbed status (camera label `Rear`, 30 fps, battery 2/3 + solar, −58 dBm,
 guides on, firmware `V0.33-250220`) is the `pre.html` block inside `make.sh`.
 Edit it there to change what the overlay shows.

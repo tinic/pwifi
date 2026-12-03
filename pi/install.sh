@@ -68,7 +68,10 @@ fi
 echo "== systemd service"
 # Disable legacy multi-service stack if present
 systemctl disable --now pwifi-rx pwifi-mediamtx pwifi-web 2>/dev/null || true
-install -m 644 "$ROOT/packaging/pwifi.service" /etc/systemd/system/pwifi.service
+if [ -f /etc/systemd/system/pwifi.service ] && grep -q '/opt/pwifi/pwifi' /etc/systemd/system/pwifi.service 2>/dev/null; then
+    rm -f /etc/systemd/system/pwifi.service
+fi
+install -m 644 "$ROOT/packaging/pwifi.service" /lib/systemd/system/pwifi.service
 systemctl daemon-reload
 systemctl enable --now pwifi
 systemctl restart pwifi

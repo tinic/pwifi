@@ -46,11 +46,11 @@ const DUMMY_STATUS = {
   disk: { used_pct: 41, avail_bytes: 98000000000, limit_pct: 80 },
   cameras: [{
     name: "cam1", label: "Rear", online: true, streaming: true,
-    fps: 20, kbps: 980, codec: "hvc1.1.6.L93.B0",
+    fps: 30, kbps: 980, codec: "hvc1.1.6.L93.B0",
     mirror: false, flip: false, guides: true,
     brightness: 100, contrast: 100,
     battery_level: 2, battery_max: 3, solar: true,
-    tx_rate: "OFDM 18M", uptime_s: 2521, reboots: 0, firmware: "V0.33-250220",
+    tx_rate: "OFDM 36M", uptime_s: 2521, reboots: 0, firmware: "V0.33-250220",
     frames: 50342, units_lost: 3, incomplete: 1, idr: 412,
     learned: true, emulating: false,
     monitor_brightness: 5, monitor_contrast: 5, monitor_saturation: 5, monitor_image_max: 9
