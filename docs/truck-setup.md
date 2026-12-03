@@ -111,7 +111,7 @@ The cameras send 1280×720 H.265 (HEVC) at 30 fps. The web app selects the best 
 ## Multiple cameras
 
 - **Passive mode (with vendor monitor):** fully supported. Each camera has its own pair ID, gets a persistent name (`cam1`, `cam2`, ...) in `/var/lib/pwifi/cameras.json`, and gets its own reassembler, recorder, live stream, RTSP path, and HUD tile (Single / PiP / Grid).
-- **Monitor emulation mode (without vendor monitor):** currently emulates **one camera at a time**. Identities for multiple cameras are auto-learned in `/var/lib/pwifi/learned.json`, and multi-slot round-robin polling is planned.
+- **Monitor emulation mode (without vendor monitor):** fully supported. Auto-learn each camera once from the vendor monitor into `/var/lib/pwifi/learned.json`, then toggle **Run without vendor screen** ON for every camera you want to run in Settings (or pass repeatable `--emulate <addr1>,<pair_id>,<slot>` flags in `/etc/default/pwifi`). `pwifi` polls all enabled camera slots round-robin on the single WiFi adapter with independent per-camera link state, ACK bitmaps, and ISP sensor controls.
 
 ## Troubleshooting
 

@@ -571,13 +571,18 @@ sudo /opt/pwifi/pwifi listen --seconds 10
 
 # 2. Turn off the vendor monitor and run with the printed flags (or put them in /etc/default/pwifi):
 sudo /opt/pwifi/pwifi run --emulate <cam_addr1> --emulate-pair-id <pair_id> --emulate-slot <slot>
+
+# Or for multiple cameras at once (repeatable):
+sudo /opt/pwifi/pwifi run \
+  --emulate <cam1_addr1>,<cam1_pair_id>,<cam1_slot> \
+  --emulate <cam2_addr1>,<cam2_pair_id>,<cam2_slot>
 ```
 
-No capture file is required — `pwifi` synthesizes the poll/CTS templates directly from `(cam_addr1, pair_id, slot)` (passing `--emulate-pcap <file.pcap>` is still supported as an optional template override).
+No capture file is required — `pwifi` synthesizes the poll/CTS templates directly from `(cam_addr1, pair_id, slot)` (passing `--emulate-pcap <file.pcap>` is still supported as an optional template override). When multiple cameras are enabled, `pwifi` polls their slots round-robin on the single WiFi adapter with shared channel-quiet / TX-echo gating, independent per-camera ACK bitmaps and ISP settings, and automatic search backoff for offline cameras so they do not starve active streams.
 
 ## Why it matters
 
-The vendor screen stops being part of the system: the Pi can bring the camera up itself and the original monitor can stay in a drawer. Emulating the monitor also unlocks live camera hardware ISP controls (sensor brightness, contrast, saturation, and 50/60 Hz anti-flicker) over poll body `+16`.
+The vendor screen stops being part of the system: the Pi can bring the cameras up itself and the original monitor can stay in a drawer. Emulating the monitor also unlocks live per-camera hardware ISP controls (sensor brightness, contrast, saturation, and 50/60 Hz anti-flicker) over poll body `+16`.
 
 ## Safety and legal
 
@@ -587,5 +592,4 @@ The vendor screen stops being part of the system: the Pi can bring the camera up
 
 ## Open work
 
-- **Multi-camera emulation:** passive mode already receives, records, and displays multiple cameras simultaneously, and `learned.json` stores identities per camera, but `MonitorEmulator` currently polls one camera at a time. Extending it to round-robin up to 4 learned camera slots (matching the vendor monitor's 4-slot cadence) is the next step for multi-camera setups without the vendor monitor.
 - **Direct over-the-air pairing:** today a camera must be heard paired with its vendor monitor once (for a few seconds) so `pwifi` can learn its `(cam_addr1, pair_id, slot)`. Reverse-engineering the camera's `Pair` button handshake (`Enter Pair mode` / `RF_TX_PAIR_FINISH`) would allow pairing a brand-new camera directly to `pwifi`.

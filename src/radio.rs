@@ -1,5 +1,6 @@
 use crate::emulator::{
-    parse_mac, parse_pair_id, synthesize_templates, EmulatorConfig, MonitorEmulator, Templates,
+    parse_mac, parse_pair_id, synthesize_templates, EmulatorConfig, EmulatorTarget,
+    MonitorEmulator, Templates,
 };
 use crate::fmp4::{
     build_frame_fragment, build_init_segment, build_media_fragment, frame_duration_90k,
@@ -205,6 +206,8 @@ pub struct CameraStatusJson {
     pub learned: bool,
     /// Whether our built-in monitor emulator is actively polling this camera.
     pub emulating: bool,
+    /// Per-camera emulator link phase ("searching", "heard", "linked") while emulating.
+    pub emu_phase: Option<String>,
     /// Hardware ISP settings sent by our emulator (0..=9, 5 default).
     pub cam_brightness: u8,
     pub cam_contrast: u8,
@@ -477,7 +480,7 @@ impl CameraHub {
         &self,
         settings: &CameraSettings,
         learned: bool,
-        emulating: bool,
+        emu_phase: Option<String>,
         now: Instant,
     ) -> CameraStatusJson {
         let g = self.inner.read().unwrap();
@@ -537,7 +540,8 @@ impl CameraHub {
             monitor_saturation: monitor.map(|m| m.saturation),
             monitor_image_max: proto::IMAGE_LEVEL_MAX,
             learned,
-            emulating,
+            emulating: emu_phase.is_some(),
+            emu_phase,
             cam_brightness: isp.brightness,
             cam_contrast: isp.contrast,
             cam_saturation: isp.saturation,
@@ -553,7 +557,7 @@ pub struct AppState {
     pub settings: RwLock<HashMap<String, CameraSettings>>,
     pub pair_to_name: RwLock<HashMap<String, String>>,
     pub learned: RwLock<HashMap<String, LearnedCamera>>,
-    pub active_emu_pair: RwLock<Option<String>>,
+    pub active_emu: RwLock<HashMap<String, EmulatorStatus>>,
     pub hubs: RwLock<HashMap<String, Arc<CameraHub>>>,
     pub radio: RwLock<InterfaceStatus>,
     pub settings_gen: AtomicU64,
@@ -582,7 +586,7 @@ impl AppState {
             settings: RwLock::new(settings),
             pair_to_name: RwLock::new(pair_to_name),
             learned: RwLock::new(learned),
-            active_emu_pair: RwLock::new(None),
+            active_emu: RwLock::new(HashMap::new()),
             hubs: RwLock::new(HashMap::new()),
             radio: RwLock::new(InterfaceStatus::default()),
             settings_gen: AtomicU64::new(1),
@@ -643,56 +647,70 @@ impl AppState {
         self.settings_gen.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Resolve which camera (if any) should be emulated right now, along with its
-    /// templates and current ISP image settings.
-    pub fn desired_emulator(
-        &self,
-        cli_emu: &Option<(Templates, EmulatorConfig)>,
-    ) -> Option<(String, Templates, EmulatorConfig, proto::ImageSettings)> {
+    /// Resolve all cameras that should be emulated right now, along with their
+    /// templates and current per-camera ISP image settings.
+    pub fn desired_emulators(&self, cli_emus: &[Templates]) -> Vec<EmulatorTarget> {
         let settings = self.settings.read().unwrap();
         let pair_to_name = self.pair_to_name.read().unwrap();
         let learned = self.learned.read().unwrap();
 
-        let cli_pair = cli_emu.as_ref().map(|(t, _)| proto::pair_id_hex(&t.linked));
-        let default_cfg = cli_emu
-            .as_ref()
-            .map(|(_, c)| c.clone())
-            .unwrap_or_default();
+        let cli_by_pair: HashMap<String, &Templates> = cli_emus
+            .iter()
+            .map(|t| (proto::pair_id_hex(&t.linked), t))
+            .collect();
 
-        // 1. Any camera explicitly enabled via Settings (`emulate == Some(true)`).
-        let mut explicit: Vec<(&String, &String)> = pair_to_name.iter().collect();
-        explicit.sort_by(|a, b| a.1.cmp(b.1));
-        for (pair, name) in explicit {
+        let mut out: Vec<EmulatorTarget> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // 1. All cameras known in `cameras.json`, sorted by camera name (`cam1`, `cam2`, ...).
+        let mut by_name: Vec<(&String, &String)> = pair_to_name.iter().collect();
+        by_name.sort_by(|a, b| a.1.cmp(b.1));
+        for (pair, name) in by_name {
             let st = settings.get(name);
-            if st.and_then(|s| s.emulate) != Some(true) {
+            let want = match st.and_then(|s| s.emulate) {
+                Some(true) => true,
+                Some(false) => false,
+                None => cli_by_pair.contains_key(pair),
+            };
+            if !want {
                 continue;
             }
             let isp = st.map(CameraSettings::isp_settings).unwrap_or_default();
-            if cli_pair.as_deref() == Some(pair.as_str()) {
-                if let Some((t, c)) = cli_emu {
-                    return Some((pair.clone(), t.clone(), c.clone(), isp));
-                }
-            }
-            if let Some(lc) = learned.get(pair) {
+            let tmpl = if let Some(t) = cli_by_pair.get(pair) {
+                Some((*t).clone())
+            } else if let Some(lc) = learned.get(pair) {
                 if let (Ok(cam), Ok(p)) = (parse_mac(&lc.cam_addr1), parse_pair_id(&lc.pair_id)) {
-                    let tmpl = synthesize_templates(cam, p, lc.slot);
-                    return Some((pair.clone(), tmpl, default_cfg, isp));
+                    Some(synthesize_templates(cam, p, lc.slot))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(templates) = tmpl {
+                if seen.insert(pair.clone()) {
+                    out.push(EmulatorTarget {
+                        pair_id: pair.clone(),
+                        templates,
+                        image_ctrl: isp,
+                    });
                 }
             }
         }
 
-        // 2. Fallback to CLI `--emulate` unless the user explicitly disabled it in Settings.
-        if let Some((t, c)) = cli_emu {
+        // 2. Any CLI `--emulate` camera not yet present in `pair_to_name`.
+        for t in cli_emus {
             let pair = proto::pair_id_hex(&t.linked);
-            let name = pair_to_name.get(&pair);
-            let st = name.and_then(|n| settings.get(n));
-            if st.and_then(|s| s.emulate) != Some(false) {
-                let isp = st.map(CameraSettings::isp_settings).unwrap_or_default();
-                return Some((pair, t.clone(), c.clone(), isp));
+            if seen.insert(pair.clone()) {
+                out.push(EmulatorTarget {
+                    pair_id: pair,
+                    templates: t.clone(),
+                    image_ctrl: proto::ImageSettings::default(),
+                });
             }
         }
 
-        None
+        out
     }
 
     /// The hub of an already-discovered camera, without creating one.
@@ -762,14 +780,6 @@ impl AppState {
             (v != proto::IMAGE_LEVEL_DEFAULT).then_some(v)
         };
         let mut s = self.settings.write().unwrap();
-        // Only one camera can be emulated at a time on a single radio; clear others if enabling.
-        if p.emulate == Some(true) {
-            for (k, v) in s.iter_mut() {
-                if k != &p.cam && v.emulate == Some(true) {
-                    v.emulate = Some(false);
-                }
-            }
-        }
         let entry = s.entry(p.cam).or_default();
         if let Some(l) = p.label {
             entry.label = l.chars().take(MAX_LABEL_CHARS).collect();
@@ -814,7 +824,7 @@ impl AppState {
         let radio = self.radio.read().unwrap().clone();
         let settings = self.settings.read().unwrap().clone();
         let learned = self.learned.read().unwrap().clone();
-        let active_emu = self.active_emu_pair.read().unwrap().clone();
+        let active_emu = self.active_emu.read().unwrap().clone();
         let hubs: Vec<Arc<CameraHub>> = self.hubs.read().unwrap().values().cloned().collect();
 
         let mut cameras: Vec<CameraStatusJson> = hubs
@@ -822,8 +832,8 @@ impl AppState {
             .map(|h| {
                 let st = settings.get(&h.name).cloned().unwrap_or_default();
                 let is_learned = learned.contains_key(&h.pair_id);
-                let is_emulating = active_emu.as_deref() == Some(h.pair_id.as_str());
-                h.status_json(&st, is_learned, is_emulating, now)
+                let emu_phase = active_emu.get(&h.pair_id).map(|e| e.phase.clone());
+                h.status_json(&st, is_learned, emu_phase, now)
             })
             .collect();
         cameras.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1178,7 +1188,8 @@ fn send_raw_frame(fd: RawFd, frame: &[u8], rate: Option<u8>) {
 pub struct RadioConfig {
     pub iface: Option<String>,
     pub hold: f64,
-    pub emulate: Option<(Templates, EmulatorConfig)>,
+    pub emulate_targets: Vec<Templates>,
+    pub emulate_cfg: EmulatorConfig,
 }
 
 struct RadioCam {
@@ -1188,39 +1199,40 @@ struct RadioCam {
     last_cam_status: Instant,
 }
 
+fn publish_emu_snapshots(state: &AppState, emu: &MonitorEmulator) {
+    let mut map = HashMap::new();
+    for snap in emu.slot_snapshots() {
+        map.insert(
+            snap.pair_id,
+            EmulatorStatus {
+                phase: snap.phase.as_str().to_string(),
+                ack: snap.ack,
+                sent: snap.sent,
+            },
+        );
+    }
+    *state.active_emu.write().unwrap() = map;
+}
+
 /// Main dedicated OS thread for single-adapter WiFi capture, monitor emulation, and reassembly.
 pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
     let mut cams: HashMap<[u8; 4], RadioCam> = HashMap::new();
-    let mut emulator: Option<MonitorEmulator> = None;
+    let mut emulator = MonitorEmulator::new(cfg.emulate_cfg.clone());
     let mut applied_gen: u64 = 0;
 
-    let sync_emulator = |emu: &mut Option<MonitorEmulator>, last_gen: &mut u64| {
+    let sync_emulator = |emu: &mut MonitorEmulator, last_gen: &mut u64| {
         let gen = state.settings_gen.load(Ordering::Relaxed);
         if gen == *last_gen {
             return;
         }
         *last_gen = gen;
-        match state.desired_emulator(&cfg.emulate) {
-            Some((pair, tmpl, ecfg, isp)) => {
-                let same = emu.as_ref().map(|e| e.pair_id_hex() == pair).unwrap_or(false);
-                if !same {
-                    eprintln!("pwifi: starting monitor emulator for pair {}", pair);
-                    let mut m = MonitorEmulator::new(tmpl, ecfg);
-                    m.set_image_control(isp);
-                    *emu = Some(m);
-                } else if let Some(ref mut m) = emu {
-                    m.set_image_control(isp);
-                }
-                *state.active_emu_pair.write().unwrap() = Some(pair);
-            }
-            None => {
-                if emu.is_some() {
-                    eprintln!("pwifi: stopping monitor emulator (passive mode)");
-                    *emu = None;
-                }
-                *state.active_emu_pair.write().unwrap() = None;
-            }
+        let was_active = !emu.is_empty();
+        let targets = state.desired_emulators(&cfg.emulate_targets);
+        emu.sync_targets(&targets, cfg.emulate_cfg.clone(), Instant::now());
+        if was_active && emu.is_empty() {
+            eprintln!("pwifi: stopping monitor emulator (passive mode)");
         }
+        publish_emu_snapshots(&state, emu);
     };
 
     sync_emulator(&mut emulator, &mut applied_gen);
@@ -1299,8 +1311,8 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
         while !state.shutdown.load(Ordering::Relaxed) && !fatal_err {
             sync_emulator(&mut emulator, &mut applied_gen);
             let mut now = Instant::now();
-            let timeout_us: u64 = if let Some(ref mut emu) = emulator {
-                emu.tick(now, |frame, rate| {
+            let timeout_us: u64 = if !emulator.is_empty() {
+                emulator.tick(now, |frame, rate| {
                     send_raw_frame(fd, frame, rate);
                 })
             } else {
@@ -1363,8 +1375,8 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                         continue;
                     };
 
-                    if let Some(ref mut emu) = emulator {
-                        emu.on_rx_frame(rt.frame, rt.is_tx_echo, now);
+                    if !emulator.is_empty() {
+                        emulator.on_rx_frame(rt.frame, rt.is_tx_echo, now);
                     }
                     if rt.is_tx_echo {
                         continue;
@@ -1447,11 +1459,16 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                     v.sort_unstable();
                     Some(v[v.len() / 2])
                 };
-                let emu_st = emulator.as_ref().map(|e| EmulatorStatus {
-                    phase: e.phase.as_str().to_string(),
-                    ack: e.rx_state.ack(),
-                    sent: e.sent,
-                });
+                publish_emu_snapshots(&state, &emulator);
+                let emu_st = if emulator.is_empty() {
+                    None
+                } else {
+                    Some(EmulatorStatus {
+                        phase: emulator.summary_phase().as_str().to_string(),
+                        ack: emulator.first_ack(),
+                        sent: emulator.sent,
+                    })
+                };
                 let mut r = state.radio.write().unwrap();
                 r.packets = packets;
                 r.video = video_pkts;

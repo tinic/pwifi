@@ -794,7 +794,8 @@ function renderStats() {
     if (!st) continue;
     const rssi = lastRadio?.rssi_dbm != null ? ` · ${lastRadio.rssi_dbm} dBm` : '';
     const phy = st.tx_rate ? ` · ${st.tx_rate}` : '';
-    const emu = st.emulating && lastRadio?.emulator ? ` · link ${lastRadio.emulator.phase}` : '';
+    const emuPhase = st.emu_phase || lastRadio?.emulator?.phase;
+    const emu = st.emulating && emuPhase ? ` · link ${emuPhase}` : '';
     const rate = st.streaming ? ` · ${st.fps} fps (${st.kbps} kbps)` : '';
     const bat = st.battery_level != null ? ` · ${batteryText(st)}` : '';
     const up = st.uptime_s != null ? ` · up ${fmtUptime(st.uptime_s)}` : '';

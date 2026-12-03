@@ -10,6 +10,7 @@ mod web;
 use clap::{Parser, Subcommand};
 use emulator::{
     load_templates_from_pcap, parse_mac, parse_pair_id, synthesize_templates, EmulatorConfig,
+    Templates,
 };
 use fmp4::{
     build_frame_fragment, build_init_segment, frame_duration_90k, strip_start_code, us_to_90k,
@@ -64,9 +65,10 @@ enum Command {
         /// Recording file rotation interval in seconds.
         #[arg(long, default_value_t = 600)]
         segment_secs: u64,
-        /// Enable in-process monitor emulator targeting this camera addr1 (e.g. aa:bb:cc:dd:ee:ff).
+        /// Enable in-process monitor emulator for a camera: `<addr1>` (with --emulate-pcap / --emulate-pair-id)
+        /// or `<addr1>,<pair_id>[,<slot>]`. Repeat for multiple cameras.
         #[arg(long)]
-        emulate: Option<String>,
+        emulate: Vec<String>,
         /// Pcap containing a linked MR6612 frame for the emulated camera.
         #[arg(long)]
         emulate_pcap: Option<String>,
@@ -171,6 +173,51 @@ async fn main() {
     }
 }
 
+/// Parse one `--emulate` argument: either `<addr1>,<pair_id>[,<slot>]` or `<addr1>`
+/// combined with `--emulate-pcap` / `--emulate-pair-id` / `--emulate-slot`.
+fn parse_emulate_spec(
+    spec: &str,
+    default_pcap: Option<&str>,
+    default_pair: Option<&str>,
+    default_slot: u8,
+) -> Result<Templates, String> {
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [cam_str] => {
+            let cam = parse_mac(cam_str)?;
+            if let Some(pcap) = default_pcap {
+                load_templates_from_pcap(pcap, cam)
+                    .map_err(|e| format!("failed to load emulate pcap '{}': {}", pcap, e))
+            } else if let Some(pair_str) = default_pair {
+                let pair = parse_pair_id(pair_str)?;
+                Ok(synthesize_templates(cam, pair, default_slot))
+            } else {
+                Err(
+                    "--emulate requires `<addr1>,<pair_id>[,<slot>]`, or --emulate-pcap <file>, or --emulate-pair-id <8-hex>"
+                        .into(),
+                )
+            }
+        }
+        [cam_str, pair_str] => {
+            let cam = parse_mac(cam_str)?;
+            let pair = parse_pair_id(pair_str)?;
+            Ok(synthesize_templates(cam, pair, default_slot))
+        }
+        [cam_str, pair_str, slot_str] => {
+            let cam = parse_mac(cam_str)?;
+            let pair = parse_pair_id(pair_str)?;
+            let slot: u8 = slot_str
+                .parse()
+                .map_err(|_| format!("invalid emulate slot '{}'", slot_str))?;
+            Ok(synthesize_templates(cam, pair, slot))
+        }
+        _ => Err(format!(
+            "invalid --emulate value '{}' (expected <addr1> or <addr1>,<pair_id>[,<slot>])",
+            spec
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     iface: Option<String>,
@@ -180,7 +227,7 @@ async fn cmd_run(
     hold: f64,
     retain_hours: f64,
     segment_secs: u64,
-    emulate: Option<String>,
+    emulate: Vec<String>,
     emulate_pcap: Option<String>,
     emulate_pair_id: Option<String>,
     emulate_slot: u8,
@@ -188,38 +235,34 @@ async fn cmd_run(
     no_sack: bool,
     interval_us: u64,
 ) -> Result<(), String> {
-    let emulate_cfg = if let Some(cam_str) = emulate {
-        let cam = parse_mac(&cam_str)?;
-        let templates = if let Some(pcap) = emulate_pcap {
-            load_templates_from_pcap(&pcap, cam)
-                .map_err(|e| format!("failed to load emulate pcap '{}': {}", pcap, e))?
-        } else if let Some(pair_str) = emulate_pair_id {
-            let pair = parse_pair_id(&pair_str)?;
-            synthesize_templates(cam, pair, emulate_slot)
-        } else {
-            return Err(
-                "--emulate requires either --emulate-pcap <file> or --emulate-pair-id <8-hex>"
-                    .into(),
-            );
-        };
-        let cfg = EmulatorConfig {
-            request_idr,
-            sack_on: !no_sack,
-            interval_us,
-        };
-        eprintln!(
-            "pwifi: monitor emulator enabled for {} (sack={}, interval={}us)",
-            cam_str, cfg.sack_on, cfg.interval_us
-        );
-        Some((templates, cfg))
-    } else {
-        None
+    let emulate_cfg = EmulatorConfig {
+        request_idr,
+        sack_on: !no_sack,
+        interval_us,
     };
+    let mut emulate_targets: Vec<Templates> = Vec::with_capacity(emulate.len());
+    for spec in &emulate {
+        let tmpl = parse_emulate_spec(
+            spec,
+            emulate_pcap.as_deref(),
+            emulate_pair_id.as_deref(),
+            emulate_slot,
+        )?;
+        emulate_targets.push(tmpl);
+    }
+    if !emulate_targets.is_empty() {
+        eprintln!(
+            "pwifi: monitor emulator configured via CLI for {} camera(s) (sack={}, interval={}us)",
+            emulate_targets.len(),
+            emulate_cfg.sack_on,
+            emulate_cfg.interval_us
+        );
+    }
 
     let rt_handle = tokio::runtime::Handle::current();
     let state = AppState::new(data_dir, retain_hours, segment_secs, rt_handle);
 
-    if let Some((ref tmpl, _)) = emulate_cfg {
+    for tmpl in &emulate_targets {
         if let Some(ident) = proto::MonitorIdentity::from_poll(&tmpl.linked) {
             state.seed_cli_emulate(ident.pair_id_hex(), ident.addr1_string(), ident.slot);
         }
@@ -229,7 +272,8 @@ async fn cmd_run(
     let radio_cfg = RadioConfig {
         iface,
         hold,
-        emulate: emulate_cfg,
+        emulate_targets,
+        emulate_cfg,
     };
     let radio_thread = std::thread::Builder::new()
         .name("pwifi-radio".into())
@@ -665,7 +709,7 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
     }
     let mut ids: Vec<_> = monitor_ids.into_iter().collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
-    for (pair, ident) in ids {
+    for (pair, ident) in &ids {
         println!(
             "emulate pair={}: PWIFI_ARGS=\"--emulate {} --emulate-pair-id {} --emulate-slot {}\"",
             pair,
@@ -673,6 +717,20 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
             ident.pair_id_hex(),
             ident.slot
         );
+    }
+    if ids.len() > 1 {
+        let joined: Vec<String> = ids
+            .iter()
+            .map(|(_, ident)| {
+                format!(
+                    "--emulate {},{},{}",
+                    ident.addr1_string(),
+                    ident.pair_id_hex(),
+                    ident.slot
+                )
+            })
+            .collect();
+        println!("emulate all ({} cameras): PWIFI_ARGS=\"{}\"", ids.len(), joined.join(" "));
     }
     Ok(())
 }
@@ -758,5 +816,30 @@ mod tests {
             output_path_for_camera(base, "55667788", 1, false),
             PathBuf::from("/tmp/video-55667788.h265")
         );
+    }
+
+    #[test]
+    fn parses_single_and_multi_camera_emulate_specs() {
+        // Legacy split flags
+        let t1 = parse_emulate_spec("11:22:33:44:55:01", None, Some("aabbcc01"), 2).unwrap();
+        let id1 = proto::MonitorIdentity::from_poll(&t1.linked).unwrap();
+        assert_eq!(id1.addr1_string(), "11:22:33:44:55:01");
+        assert_eq!(id1.pair_id_hex(), "aabbcc01");
+        assert_eq!(id1.slot, 2);
+
+        // Multi-camera inline form with explicit slot
+        let t2 = parse_emulate_spec("11:22:33:44:55:02,aabbcc02,3", None, None, 0).unwrap();
+        let id2 = proto::MonitorIdentity::from_poll(&t2.linked).unwrap();
+        assert_eq!(id2.addr1_string(), "11:22:33:44:55:02");
+        assert_eq!(id2.pair_id_hex(), "aabbcc02");
+        assert_eq!(id2.slot, 3);
+
+        // Multi-camera inline form inheriting default slot
+        let t3 = parse_emulate_spec("11:22:33:44:55:03,aabbcc03", None, None, 1).unwrap();
+        let id3 = proto::MonitorIdentity::from_poll(&t3.linked).unwrap();
+        assert_eq!(id3.slot, 1);
+
+        // Missing pair id and pcap should fail
+        assert!(parse_emulate_spec("11:22:33:44:55:04", None, None, 0).is_err());
     }
 }
