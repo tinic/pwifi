@@ -352,6 +352,7 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
     let mut buf = vec![0u8; 4096];
     let mut seen: HashMap<String, (u64, Vec<i8>)> = HashMap::new();
     let mut cam_status: HashMap<String, proto::CameraStatus> = HashMap::new();
+    let mut monitor_image: HashMap<String, proto::ImageSettings> = HashMap::new();
 
     while Instant::now() < end {
         let mut pfd = libc::pollfd {
@@ -393,6 +394,9 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
             let pair = proto::pair_id_hex(f);
             if let Some(cs) = proto::CameraStatus::parse(f) {
                 cam_status.insert(pair.clone(), cs);
+            }
+            if let Some(img) = proto::ImageSettings::from_poll(f) {
+                monitor_image.insert(pair.clone(), img);
             }
             let key = format!("{} addr1={} pair={} len={}", tag, a1, pair, f.len());
             let entry = seen.entry(key).or_insert_with(|| (0, Vec::new()));
@@ -444,6 +448,18 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
             battery,
             if cs.solar { "yes" } else { "no" },
             cs.firmware
+        );
+    }
+    let mut pairs: Vec<_> = monitor_image.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (pair, img) in pairs {
+        println!(
+            "monitor -> pair={} brightness={}/{} contrast={}/{}",
+            pair,
+            img.brightness,
+            proto::IMAGE_LEVEL_MAX,
+            img.contrast,
+            proto::IMAGE_LEVEL_MAX
         );
     }
     Ok(())

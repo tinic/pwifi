@@ -3,10 +3,10 @@
 use crate::fmp4::build_frame_fragment;
 use crate::radio::{
     is_safe_cam_name, is_safe_filename, list_recordings, AppState, CameraHub, LiveFrame,
+    SettingsPatch,
 };
 use base64::Engine as _;
 use bytes::Bytes;
-use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -283,16 +283,9 @@ async fn handle_http(
             .await
         }
         ("POST", "/api/settings") => {
-            #[derive(Deserialize)]
-            struct Patch {
-                cam: String,
-                label: Option<String>,
-                mirror: Option<bool>,
-                guides: Option<bool>,
-            }
-            match serde_json::from_slice::<Patch>(&req.body) {
+            match serde_json::from_slice::<SettingsPatch>(&req.body) {
                 Ok(p) if is_safe_cam_name(&p.cam) => {
-                    let _ = state.update_camera_settings(&p.cam, p.label, p.mirror, p.guides);
+                    let _ = state.update_camera_settings(p);
                     write_response(
                         &mut stream,
                         "200 OK",

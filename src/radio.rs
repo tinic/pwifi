@@ -63,6 +63,28 @@ pub struct CameraSettings {
     pub mirror: bool,
     #[serde(default)]
     pub guides: bool,
+    /// On-screen picture adjustment in percent (CSS filter); `None` is 100.
+    /// This only changes how the web player shows the video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<u16>,
+}
+
+/// On-screen brightness and contrast are limited to this range (percent).
+pub const VIEW_ADJUST_MIN: u16 = 50;
+pub const VIEW_ADJUST_MAX: u16 = 200;
+pub const VIEW_ADJUST_DEFAULT: u16 = 100;
+
+/// A change to one camera's settings, as posted to `/api/settings`.
+#[derive(Debug, Deserialize)]
+pub struct SettingsPatch {
+    pub cam: String,
+    pub label: Option<String>,
+    pub mirror: Option<bool>,
+    pub guides: Option<bool>,
+    pub brightness: Option<u16>,
+    pub contrast: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +132,14 @@ pub struct CameraStatusJson {
     /// The solar panel reports sun.
     pub solar: Option<bool>,
     pub firmware: Option<String>,
+    /// On-screen picture adjustment, percent.
+    pub brightness: u16,
+    pub contrast: u16,
+    /// What the vendor monitor is sending this camera (0..=`monitor_image_max`),
+    /// while one is heard polling it.
+    pub monitor_brightness: Option<u8>,
+    pub monitor_contrast: Option<u8>,
+    pub monitor_image_max: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +185,8 @@ pub struct CameraHubInner {
     pub recent_frames: VecDeque<(Instant, usize)>,
     /// Latest status frame from the camera.
     pub camera_status: Option<proto::CameraStatus>,
+    /// Image settings in the latest poll heard from a vendor monitor.
+    pub monitor_image: Option<(Instant, proto::ImageSettings)>,
 }
 
 pub struct CameraHub {
@@ -195,6 +227,7 @@ impl CameraHub {
                 stats: ReasmStats::default(),
                 recent_frames: VecDeque::new(),
                 camera_status: None,
+                monitor_image: None,
             }),
             rec_tx,
         }
@@ -211,6 +244,12 @@ impl CameraHub {
     pub fn set_camera_status(&self, status: proto::CameraStatus) {
         if let Ok(mut g) = self.inner.write() {
             g.camera_status = Some(status);
+        }
+    }
+
+    pub fn set_monitor_image(&self, image: proto::ImageSettings, now: Instant) {
+        if let Ok(mut g) = self.inner.write() {
+            g.monitor_image = Some((now, image));
         }
     }
 
@@ -369,6 +408,10 @@ impl CameraHub {
         };
         let info = g.sps_info.clone().unwrap_or_default();
         let cam = g.camera_status.as_ref().filter(|_| online);
+        let monitor = g
+            .monitor_image
+            .filter(|(t, _)| now.saturating_duration_since(*t) < CAMERA_TIMEOUT)
+            .map(|(_, img)| img);
         CameraStatusJson {
             name: self.name.clone(),
             pair_id: self.pair_id.clone(),
@@ -392,6 +435,11 @@ impl CameraHub {
             battery_max: proto::BATTERY_LEVEL_MAX,
             solar: cam.map(|c| c.solar),
             firmware: cam.map(|c| c.firmware.clone()),
+            brightness: settings.brightness.unwrap_or(VIEW_ADJUST_DEFAULT),
+            contrast: settings.contrast.unwrap_or(VIEW_ADJUST_DEFAULT),
+            monitor_brightness: monitor.map(|m| m.brightness),
+            monitor_contrast: monitor.map(|m| m.contrast),
+            monitor_image_max: proto::IMAGE_LEVEL_MAX,
         }
     }
 }
@@ -431,6 +479,12 @@ impl AppState {
             shutdown: AtomicBool::new(false),
             rt_handle,
         })
+    }
+
+    /// The hub of an already-discovered camera, without creating one.
+    pub fn hub_for_pair(&self, pair_id: &str) -> Option<Arc<CameraHub>> {
+        let name = self.pair_to_name.read().unwrap().get(pair_id)?.clone();
+        self.hubs.read().unwrap().get(&name).cloned()
     }
 
     pub fn get_or_create_hub(&self, pair_id: &str) -> Arc<CameraHub> {
@@ -484,23 +538,27 @@ impl AppState {
         self.hubs.read().unwrap().get(name).cloned()
     }
 
-    pub fn update_camera_settings(
-        &self,
-        cam: &str,
-        label: Option<String>,
-        mirror: Option<bool>,
-        guides: Option<bool>,
-    ) -> io::Result<()> {
+    pub fn update_camera_settings(&self, p: SettingsPatch) -> io::Result<()> {
+        let adjust = |v: u16| {
+            let v = v.clamp(VIEW_ADJUST_MIN, VIEW_ADJUST_MAX);
+            (v != VIEW_ADJUST_DEFAULT).then_some(v)
+        };
         let mut s = self.settings.write().unwrap();
-        let entry = s.entry(cam.to_string()).or_default();
-        if let Some(l) = label {
+        let entry = s.entry(p.cam).or_default();
+        if let Some(l) = p.label {
             entry.label = l.chars().take(MAX_LABEL_CHARS).collect();
         }
-        if let Some(m) = mirror {
+        if let Some(m) = p.mirror {
             entry.mirror = m;
         }
-        if let Some(g) = guides {
+        if let Some(g) = p.guides {
             entry.guides = g;
+        }
+        if let Some(b) = p.brightness {
+            entry.brightness = adjust(b);
+        }
+        if let Some(c) = p.contrast {
+            entry.contrast = adjust(c);
         }
         save_json_atomic(&self.data_dir.join("settings.json"), &*s)
     }
@@ -940,7 +998,17 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                     if let Some(ref mut emu) = emulator {
                         emu.on_rx_frame(rt.frame, rt.is_tx_echo, now);
                     }
-                    if rt.is_tx_echo || !proto::is_camera(rt.frame) {
+                    if rt.is_tx_echo {
+                        continue;
+                    }
+                    if let Some(img) = proto::ImageSettings::from_poll(rt.frame) {
+                        // A vendor monitor polling one of our cameras.
+                        if let Some(hub) = state.hub_for_pair(&proto::pair_id_hex(rt.frame)) {
+                            hub.set_monitor_image(img, now);
+                        }
+                        continue;
+                    }
+                    if !proto::is_camera(rt.frame) {
                         continue;
                     }
 
