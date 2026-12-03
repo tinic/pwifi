@@ -1,0 +1,9 @@
+# Extra arguments passed to `pwifi run` by pwifi.service.
+# Examples:
+#   PWIFI_ARGS="--iface wlan1 --retain-hours 12"
+#   PWIFI_ARGS="--emulate aa:bb:cc:dd:ee:ff,11223344,0"
+#   PWIFI_ARGS="--emulate aa:bb:cc:dd:ee:ff,11223344,0 --emulate 11:22:33:44:55:66,55667788,1"
+#
+# Tip: you can also leave PWIFI_ARGS empty and enable monitorless mode per camera
+# in the web UI Settings after auto-learning from the vendor monitor once.
+PWIFI_ARGS=""

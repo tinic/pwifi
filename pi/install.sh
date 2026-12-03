@@ -1,8 +1,8 @@
 #!/bin/sh
-# pwifi installer for a Raspberry Pi (Raspberry Pi OS / Debian, arm64) with a single USB WiFi dongle.
+# pwifi source installer (prefer the .deb from GitHub Releases when possible).
 #
 # Sets up:
-#   - single statically linked Rust binary (/opt/pwifi/pwifi) providing:
+#   - single statically linked Rust binary (/usr/bin/pwifi) providing:
 #     channel 14 monitor receiver, optional monitor emulator,
 #     fMP4 disk recording (/var/lib/pwifi/recordings), RTSP (:8554), and web UI (:80)
 #   - a single systemd service (pwifi.service) that starts on boot
@@ -51,37 +51,27 @@ if [ -z "$BIN_PATH" ]; then
 fi
 
 echo "== installing binary and directories"
-install -d /opt/pwifi /var/lib/pwifi /var/lib/pwifi/recordings
-install -m 755 "$BIN_PATH" /opt/pwifi/pwifi
+install -d /var/lib/pwifi /var/lib/pwifi/recordings
+install -m 755 "$BIN_PATH" /usr/bin/pwifi
+install -m 755 "$ROOT/packaging/pwifi-setup-ap" /usr/sbin/pwifi-setup-ap
+[ -f /etc/default/pwifi ] || install -m 644 "$ROOT/packaging/pwifi.default" /etc/default/pwifi
 
 echo "== keeping NetworkManager off the USB WiFi monitor dongle"
 install -d /etc/NetworkManager/conf.d
-cat > /etc/NetworkManager/conf.d/90-pwifi.conf <<'EOF'
-[keyfile]
-# Keep NetworkManager off USB WiFi dongles used in monitor mode (built-in wlan0 stays managed for the AP)
-unmanaged-devices=driver:mt7601u;driver:ath9k_htc;driver:rt2800usb;driver:mt76x2u;driver:mt76x0u;driver:aic8800_fdrv
-EOF
+install -m 644 "$ROOT/packaging/90-pwifi.conf" /etc/NetworkManager/conf.d/90-pwifi.conf
 systemctl reload NetworkManager 2>/dev/null || true
 
 if [ -n "$AP_SSID" ]; then
-    echo "== access point '$AP_SSID' on wlan0 (5 GHz)"
-    nmcli radio wifi on
-    nmcli dev set wlan0 managed yes || true
-    nmcli con delete pwifi-ap >/dev/null 2>&1 || true
-    nmcli con add type wifi ifname wlan0 con-name pwifi-ap autoconnect yes ssid "$AP_SSID" \
-        802-11-wireless.mode ap 802-11-wireless.band a 802-11-wireless.channel 36 \
-        ipv4.method shared ipv4.addresses 10.42.0.1/24 ipv6.method disabled \
-        wifi-sec.key-mgmt wpa-psk wifi-sec.proto rsn wifi-sec.pairwise ccmp wifi-sec.group ccmp \
-        wifi-sec.psk "$AP_PASS"
-    nmcli con up pwifi-ap || echo "AP did not start yet; it will retry on boot"
+    /usr/sbin/pwifi-setup-ap "$AP_SSID" "$AP_PASS"
 fi
 
 echo "== systemd service"
 # Disable legacy multi-service stack if present
 systemctl disable --now pwifi-rx pwifi-mediamtx pwifi-web 2>/dev/null || true
-install -m 644 "$HERE/systemd/pwifi.service" /etc/systemd/system/pwifi.service
+install -m 644 "$ROOT/packaging/pwifi.service" /etc/systemd/system/pwifi.service
 systemctl daemon-reload
 systemctl enable --now pwifi
+systemctl restart pwifi
 sleep 2
 systemctl --no-pager --lines=0 status pwifi | grep -E "●|Active" || true
 echo

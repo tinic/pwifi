@@ -48,23 +48,29 @@ See [monitor-emulation.md](monitor-emulation.md) for protocol and tuning details
 
 ## Install
 
-Build the static ARM64 binary on a fast machine (or directly on the Pi with `cargo build --release`):
+### Option A — Prebuilt `.deb` package (Recommended)
+
+On Raspberry Pi OS (64-bit, Lite is fine), download the latest `arm64` `.deb` from [GitHub Releases](https://github.com/tinic/pwifi/releases/latest) and install it:
+
+```sh
+sudo apt install ./pwifi_*_arm64.deb
+```
+
+Optional: create a 5 GHz WPA2 WiFi access point (`10.42.0.1`) on the Pi's built-in `wlan0` with DHCP for your tablet, phone, and laptop:
+
+```sh
+sudo pwifi-setup-ap pwifi-cams 'choose-a-password'
+```
+
+### Option B — Build from source
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
 cargo build --release --target aarch64-unknown-linux-musl
+./packaging/build-deb.sh --arch arm64 --binary target/aarch64-unknown-linux-musl/release/pwifi
 ```
 
-On the Pi (Raspberry Pi OS 64-bit, Lite is fine):
-
-```sh
-git clone https://github.com/tinic/pwifi.git
-cd pwifi
-sudo ./pi/install.sh --binary /path/to/pwifi --ap pwifi-cams 'choose-a-password'
-```
-
-- `--ap SSID PASSWORD` creates a 5 GHz WPA2 WiFi network on the Pi's built-in `wlan0` (`10.42.0.1`) with DHCP for your tablet, phone, and laptop. Leave it out if the Pi connects to an existing network.
-- `pi/install.sh` installs `/opt/pwifi/pwifi`, keeps NetworkManager off the USB WiFi monitor dongle, and enables the single `pwifi.service` systemd unit.
+Installing the package places `/usr/bin/pwifi`, keeps NetworkManager off the USB WiFi monitor dongle, and enables the single `pwifi.service` systemd unit.
 
 Check status and logs with:
 

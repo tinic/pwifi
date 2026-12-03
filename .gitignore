@@ -8,3 +8,5 @@
 *.BIN
 __pycache__/
 target/
+dist/
+*.deb

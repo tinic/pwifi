@@ -1,0 +1,43 @@
+#!/bin/sh
+# Configure a 5 GHz WPA2 WiFi access point on the Raspberry Pi's built-in WiFi (wlan0)
+# at 10.42.0.1 for viewing pwifi cameras from an in-cab tablet, phone, or laptop.
+#
+# Usage: sudo pwifi-setup-ap <SSID> <PASSWORD> [IFACE]
+set -eu
+
+if [ "$(id -u)" != 0 ]; then
+    echo "error: run with sudo" >&2
+    exit 1
+fi
+
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+    echo "Usage: sudo pwifi-setup-ap <SSID> <PASSWORD> [IFACE]" >&2
+    echo "Example: sudo pwifi-setup-ap pwifi-cams my-wpa-password" >&2
+    exit 1
+fi
+
+AP_SSID="$1"
+AP_PASS="$2"
+AP_IFACE="${3:-wlan0}"
+
+if [ "${#AP_PASS}" -lt 8 ]; then
+    echo "error: WPA password must be at least 8 characters" >&2
+    exit 1
+fi
+
+if ! command -v nmcli >/dev/null 2>&1; then
+    echo "error: nmcli (NetworkManager) is required. Install with: sudo apt install network-manager dnsmasq-base" >&2
+    exit 1
+fi
+
+echo "== Configuring 5 GHz access point '$AP_SSID' on $AP_IFACE (10.42.0.1)"
+nmcli radio wifi on
+nmcli dev set "$AP_IFACE" managed yes || true
+nmcli con delete pwifi-ap >/dev/null 2>&1 || true
+nmcli con add type wifi ifname "$AP_IFACE" con-name pwifi-ap autoconnect yes ssid "$AP_SSID" \
+    802-11-wireless.mode ap 802-11-wireless.band a 802-11-wireless.channel 36 \
+    ipv4.method shared ipv4.addresses 10.42.0.1/24 ipv6.method disabled \
+    wifi-sec.key-mgmt wpa-psk wifi-sec.proto rsn wifi-sec.pairwise ccmp wifi-sec.group ccmp \
+    wifi-sec.psk "$AP_PASS"
+nmcli con up pwifi-ap || echo "AP did not start yet; it will activate on next boot."
+echo "Done. Connect to '$AP_SSID' and open http://10.42.0.1/"

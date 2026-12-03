@@ -17,7 +17,25 @@ Everything ships as a **single statically linked Rust binary** (`pwifi`) with no
 
 ## Quick Start
 
-### 1. Build
+### 1. Install from `.deb` Release (Recommended — Raspberry Pi OS / Debian / Ubuntu)
+
+Download the latest `arm64` (Raspberry Pi) or `amd64` (x86_64 Linux) `.deb` from [**GitHub Releases**](https://github.com/tinic/pwifi/releases/latest) and install with `apt`:
+
+```sh
+sudo apt install ./pwifi_*_arm64.deb
+```
+
+This installs `/usr/bin/pwifi`, keeps NetworkManager off USB monitor dongles, and starts `pwifi.service` automatically on boot.
+
+To also have a Raspberry Pi broadcast its own 5 GHz WiFi access point (`10.42.0.1`) for an in-cab tablet or phone:
+
+```sh
+sudo pwifi-setup-ap MyCameras my-wpa-password
+```
+
+Open **`http://<pi-hostname>.local/`** (or **`http://10.42.0.1/`** on the Pi's WiFi) in any browser.
+
+### 2. Or Build From Source
 
 On the target Linux machine (requires Rust 1.80+):
 
@@ -27,28 +45,15 @@ cd pwifi
 cargo build --release
 ```
 
-Or cross-compile a static ARM64 binary for Raspberry Pi on a fast x86_64 machine:
+Or cross-compile a static ARM64 binary and package a `.deb` on a fast x86_64 machine:
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
 cargo build --release --target aarch64-unknown-linux-musl
+./packaging/build-deb.sh --arch arm64 --binary target/aarch64-unknown-linux-musl/release/pwifi
 ```
 
-The resulting binary (`target/aarch64-unknown-linux-musl/release/pwifi`, ~1.8 MB) is fully self-contained and embeds the web UI.
-
-### 2. Install on a Raspberry Pi
-
-```sh
-sudo ./pi/install.sh --binary /path/to/pwifi
-```
-
-To also have the Pi broadcast its own 5 GHz WiFi access point (`10.42.0.1`) for an in-cab tablet or phone:
-
-```sh
-sudo ./pi/install.sh --binary /path/to/pwifi --ap MyCameras my-wpa-password
-```
-
-Open **`http://<pi-hostname>.local/`** (or **`http://10.42.0.1/`** on the Pi's WiFi) in any browser.
+*(You can also install from a local binary via `sudo ./pi/install.sh --binary /path/to/pwifi [--ap MyCameras my-wpa-password]`.)*
 
 ### 3. Running Without the Original Monitor (Optional)
 
@@ -63,7 +68,7 @@ By default `pwifi` listens passively while the vendor monitor stays powered on. 
 1. With the camera and original monitor powered on briefly, run:
 
    ```sh
-   sudo /opt/pwifi/pwifi listen --seconds 10
+   sudo pwifi listen --seconds 10
    ```
 
 2. Copy the printed `PWIFI_ARGS="..."` line (from the `MON` frame's camera address, pair ID, and slot) into `/etc/default/pwifi`, turn off the vendor monitor, and restart:
