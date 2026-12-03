@@ -3,7 +3,7 @@
 Watch and record **VEKOOTO VK7Pro** (and other Mars Semiconductor "pWiFi") wireless backup cameras on a Raspberry Pi or Linux machine using a single USB WiFi adapter.
 
 <p align="center">
-  <img src="docs/hud.png" alt="pwifi in-browser HUD: live backup-camera view with status pill, battery and solar indicator, signal strength, parking guide lines, and a bottom touch control dock" width="860">
+  <img src="docs/hud.jpg" alt="pwifi in-browser HUD: live backup-camera view with status pill, battery and solar indicator, signal strength, parking guide lines, and a bottom touch control dock" width="860">
 </p>
 <p align="center"><sub>The full-bleed touch HUD (demo frame — not a real feed). Camera status, battery/solar, link signal, parking guides, and the auto-hiding control dock overlay the live H.265 video.</sub></p>
 

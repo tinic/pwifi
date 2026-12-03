@@ -1,23 +1,24 @@
 #!/bin/sh
-# Regenerate docs/hud.png — the in-browser HUD rendered over a stand-in frame.
+# Regenerate docs/hud.jpg — the in-browser HUD rendered over a stand-in frame.
 #
 # It drives the REAL web UI (pi/web/index.html + style.css + app.js) in headless
 # Chromium, feeding it stubbed /api/status telemetry and an inert WebSocket, then
 # drops a demo photo in place of the live video. Because it loads the real markup,
 # the screenshot stays current when the HUD UI changes — just rerun this.
 #
-# The frame (frame.png) is a stand-in scene, NOT a real camera capture, so nothing
+# The frame (frame.jpg) is a stand-in scene, NOT a real camera capture, so nothing
 # from an actual feed is committed to the public repo.
 #
 # Usage:
-#   tools/hud-screenshot/make.sh [frame.png] [out.png]
-# Needs a Chromium-family browser on PATH (chromium / google-chrome).
+#   tools/hud-screenshot/make.sh [frame.jpg] [out.jpg]
+# Needs a Chromium-family browser on PATH (chromium / google-chrome), plus ffmpeg
+# (or ImageMagick convert) when writing .jpg/.jpeg output.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-FRAME="${1:-$HERE/frame.png}"
-OUT="${2:-$ROOT/docs/hud.png}"
+FRAME="${1:-$HERE/frame.jpg}"
+OUT="${2:-$ROOT/docs/hud.jpg}"
 WIDTH=1280
 HEIGHT=720
 WEB="$ROOT/pi/web"
@@ -34,7 +35,8 @@ done
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 cp -r "$WEB"/. "$TMP"/
-cp "$FRAME" "$TMP/frame.png"
+FRAME_EXT="${FRAME##*.}"
+cp "$FRAME" "$TMP/frame.$FRAME_EXT"
 
 # Injected into <head>, before app.js: dummy telemetry, no backend, no real feed.
 cat > "$TMP/pre.html" <<'PRE'
@@ -66,12 +68,12 @@ window.WebSocket = class { constructor(){ this.readyState = 0; } close(){} send(
 PRE
 
 # Injected before </body>, after app.js: drop the demo frame behind the HUD.
-cat > "$TMP/post.html" <<'POST'
+cat > "$TMP/post.html" <<POST
 <script>
 function dress() {
   document.body.classList.add('hud-awake');
   for (const tile of document.querySelectorAll('.tile')) {
-    tile.style.backgroundImage = "url('frame.png')";
+    tile.style.backgroundImage = "url('frame.$FRAME_EXT')";
     tile.style.backgroundSize = "cover";
     tile.style.backgroundPosition = "center";
     const v = tile.querySelector('video'); if (v) v.style.display = 'none';
@@ -92,11 +94,29 @@ awk -v pre="$TMP/pre.html" -v post="$TMP/post.html" '
 
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT"
+RAW_PNG="$TMP/render.png"
 "$BROWSER" --headless=new --disable-gpu --no-sandbox --disable-dev-shm-usage \
     --hide-scrollbars --force-device-scale-factor=1 \
     --user-data-dir="$TMP/prof" --window-size="${WIDTH},${HEIGHT}" \
-    --virtual-time-budget=3500 --screenshot="$OUT" \
+    --virtual-time-budget=3500 --screenshot="$RAW_PNG" \
     "file://$TMP/harness.html" >/dev/null 2>&1 || true
 
-[ -f "$OUT" ] || { echo "error: render produced no screenshot" >&2; exit 1; }
-echo "Wrote $OUT (${WIDTH}x${HEIGHT}) via $BROWSER"
+[ -f "$RAW_PNG" ] || { echo "error: render produced no screenshot" >&2; exit 1; }
+
+case "$OUT" in
+    *.jpg|*.jpeg|*.JPG|*.JPEG)
+        if command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -y -loglevel error -i "$RAW_PNG" -pix_fmt yuvj444p -q:v 3 -frames:v 1 -update 1 "$OUT"
+        elif command -v convert >/dev/null 2>&1; then
+            convert "$RAW_PNG" -sampling-factor 4:4:4 -quality 88 "$OUT"
+        else
+            echo "error: ffmpeg or ImageMagick convert required for JPEG output ($OUT)" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        cp "$RAW_PNG" "$OUT"
+        ;;
+esac
+
+echo "Wrote $OUT (${WIDTH}x${HEIGHT}, $(wc -c < "$OUT") bytes) via $BROWSER"
