@@ -454,9 +454,15 @@ dialog.sheet {
   border: 1.5px solid var(--glass-border);
   border-radius: 26px;
   padding: 0;
+  overflow: hidden;
   backdrop-filter: blur(24px);
   -webkit-backdrop-filter: blur(24px);
   box-shadow: 0 28px 72px rgba(0, 0, 0, 0.8);
+}
+
+dialog.sheet[open] {
+  display: flex;
+  flex-direction: column;
 }
 
 dialog.sheet::backdrop {
@@ -465,6 +471,7 @@ dialog.sheet::backdrop {
 }
 
 .dlg-head {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -497,9 +504,11 @@ dialog.sheet::backdrop {
 .close-btn:active { transform: scale(0.94); }
 
 #rec-body, #set-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 18px 22px;
   overflow-y: auto;
-  max-height: calc(90dvh - 96px);
+  -webkit-overflow-scrolling: touch;
 }
 
 #rec-video {
@@ -677,8 +686,10 @@ dialog.sheet::backdrop {
 }
 
 .hint {
+  flex: none;
   color: var(--dim);
-  font-size: 15px;
-  padding: 0 22px 18px;
+  font-size: 14px;
+  padding: 12px 22px 14px;
   margin: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
