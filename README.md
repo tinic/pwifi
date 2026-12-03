@@ -52,23 +52,21 @@ Open **`http://<pi-hostname>.local/`** (or **`http://10.42.0.1/`** on the Pi's W
 
 ### 3. Running Without the Original Monitor (Optional)
 
-By default `pwifi` listens passively while the vendor monitor stays powered on. To replace the vendor screen completely, let `pwifi` emulate it:
+By default `pwifi` listens passively while the vendor monitor stays powered on. To replace the vendor screen completely:
 
-1. With the camera and original monitor powered on briefly, find your camera's `addr1` and `pair` ID:
+**Option A — Auto-learn from the Web UI (easiest):**
+1. Power on the original vendor monitor and camera together for a few seconds while `pwifi` is running.
+2. `pwifi` automatically learns the camera's monitor identity and saves it in `/var/lib/pwifi/learned.json`.
+3. Turn off the vendor monitor, open **Settings** in the HUD, and turn on **Run without vendor screen** (which also unlocks live camera sensor brightness/contrast/saturation controls).
+
+**Option B — Via CLI (`pwifi listen`):**
+1. With the camera and original monitor powered on briefly, run:
 
    ```sh
    sudo /opt/pwifi/pwifi listen --seconds 10
    ```
 
-2. Add those values to `/etc/default/pwifi`:
-
-   ```sh
-   PWIFI_ARGS="--emulate aa:bb:cc:dd:ee:ff --emulate-pair-id 11223344"
-   ```
-
-   *(If you have a monitor capture pcap, you can pass `--emulate-pcap /path/to/identity.pcap` instead of `--emulate-pair-id`.)*
-
-3. Turn off the vendor monitor and restart the service:
+2. Copy the printed `PWIFI_ARGS="..."` line (from the `MON` frame's camera address, pair ID, and slot) into `/etc/default/pwifi`, turn off the vendor monitor, and restart:
 
    ```sh
    sudo systemctl restart pwifi

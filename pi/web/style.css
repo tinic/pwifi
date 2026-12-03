@@ -614,7 +614,17 @@ dialog.sheet::backdrop {
 .set-note {
   color: var(--dim);
   font-size: 14px;
-  margin: -2px 0 4px;
+  margin: -2px 0 6px;
+}
+.set-subhead {
+  margin: 16px 0 6px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 /* Touch pill switch */

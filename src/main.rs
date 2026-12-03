@@ -219,6 +219,12 @@ async fn cmd_run(
     let rt_handle = tokio::runtime::Handle::current();
     let state = AppState::new(data_dir, retain_hours, segment_secs, rt_handle);
 
+    if let Some((ref tmpl, _)) = emulate_cfg {
+        if let Some(ident) = proto::MonitorIdentity::from_poll(&tmpl.linked) {
+            state.seed_cli_emulate(ident.pair_id_hex(), ident.addr1_string(), ident.slot);
+        }
+    }
+
     let radio_state = Arc::clone(&state);
     let radio_cfg = RadioConfig {
         iface,
@@ -537,6 +543,7 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
     let mut seen: HashMap<String, (u64, Vec<i8>)> = HashMap::new();
     let mut cam_status: HashMap<String, proto::CameraStatus> = HashMap::new();
     let mut monitor_image: HashMap<String, proto::ImageSettings> = HashMap::new();
+    let mut monitor_ids: HashMap<String, proto::MonitorIdentity> = HashMap::new();
 
     while Instant::now() < end {
         let mut pfd = libc::pollfd {
@@ -582,6 +589,9 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
             if let Some(img) = proto::ImageSettings::from_poll(f) {
                 monitor_image.insert(pair.clone(), img);
             }
+            if let Some(ident) = proto::MonitorIdentity::from_poll(f) {
+                monitor_ids.insert(ident.pair_id_hex(), ident);
+            }
             let key = format!("{} addr1={} pair={} len={}", tag, a1, pair, f.len());
             let entry = seen.entry(key).or_insert_with(|| (0, Vec::new()));
             entry.0 += 1;
@@ -626,11 +636,16 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
             .battery_level
             .map(|l| format!("{}/{}", l, proto::BATTERY_LEVEL_MAX))
             .unwrap_or_else(|| "unknown".to_string());
+        let rate = proto::tx_rate_name(cs.tx_rate).unwrap_or("unknown");
+        let up_s = cs.uptime_us / 1_000_000;
         println!(
-            "camera pair={} battery={} solar={} firmware={}",
+            "camera pair={} battery={} solar={} rate=\"{}\" uptime={}m{:02}s firmware={}",
             pair,
             battery,
             if cs.solar { "yes" } else { "no" },
+            rate,
+            up_s / 60,
+            up_s % 60,
             cs.firmware
         );
     }
@@ -638,12 +653,25 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     for (pair, img) in pairs {
         println!(
-            "monitor -> pair={} brightness={}/{} contrast={}/{}",
+            "monitor -> pair={} brightness={}/{} contrast={}/{} saturation={}/{}",
             pair,
             img.brightness,
             proto::IMAGE_LEVEL_MAX,
             img.contrast,
+            proto::IMAGE_LEVEL_MAX,
+            img.saturation,
             proto::IMAGE_LEVEL_MAX
+        );
+    }
+    let mut ids: Vec<_> = monitor_ids.into_iter().collect();
+    ids.sort_by(|a, b| a.0.cmp(&b.0));
+    for (pair, ident) in ids {
+        println!(
+            "emulate pair={}: PWIFI_ARGS=\"--emulate {} --emulate-pair-id {} --emulate-slot {}\"",
+            pair,
+            ident.addr1_string(),
+            ident.pair_id_hex(),
+            ident.slot
         );
     }
     Ok(())

@@ -436,6 +436,8 @@ impl Default for EmulatorConfig {
 pub struct MonitorEmulator {
     tmap: Templates,
     cfg: EmulatorConfig,
+    image_ctrl: crate::proto::ImageSettings,
+    pair_id: String,
     slot: u8,
     cnt: u32,
     us: u32,
@@ -466,9 +468,12 @@ impl MonitorEmulator {
         let token = get_u32(b, poll::TOKEN);
         let n = tmap.linked[ADDR2_SEQ];
         let echo = b[poll::ECHO];
+        let pair_id = crate::proto::pair_id_hex(&tmap.linked);
         Self {
             tmap,
             cfg,
+            image_ctrl: crate::proto::ImageSettings::default(),
+            pair_id,
             slot,
             cnt: 1,
             us,
@@ -489,6 +494,14 @@ impl MonitorEmulator {
             need_discovery: true,
             seen_since_tick: false,
         }
+    }
+
+    pub fn pair_id_hex(&self) -> &str {
+        &self.pair_id
+    }
+
+    pub fn set_image_control(&mut self, img: crate::proto::ImageSettings) {
+        self.image_ctrl = img;
     }
 
     /// Feed every received frame (and mac80211 TX-completion echo) from the radio socket.
@@ -546,6 +559,9 @@ impl MonitorEmulator {
         put_u32(b, poll::TIMER_US, self.us);
         put_u32(b, poll::TOKEN, self.token);
         b[poll::ECHO] = self.echo;
+        if b[poll::LINK_STATE] == poll::LINK_UP {
+            put_u16(b, poll::IMAGE_CTRL, self.image_ctrl.encode_linked());
+        }
         if self.cfg.request_idr {
             b[poll::IDR_REQUEST] |= poll::IDR_REQUEST_BIT;
         }

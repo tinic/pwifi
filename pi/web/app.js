@@ -618,13 +618,16 @@ async function loadRecs() {
 }
 
 // ---------------------------------------------------------------- settings sheet
-$('#btn-settings').addEventListener('click', () => {
+function buildSettingsBody() {
   const body = $('#set-body');
   const names = online();
-  if (!names.length) body.replaceChildren(h('p', {}, 'No cameras detected yet.'));
-  else body.replaceChildren(...names.map((n) => {
+  if (!names.length) {
+    body.replaceChildren(h('p', {}, 'No cameras detected yet.'));
+    return;
+  }
+  body.replaceChildren(...names.map((n) => {
     const st = cams.get(n).status;
-    return h('div', { class: 'set-cam' },
+    const parts = [
       h('h3', {}, st.label || n),
       h('label', { class: 'set-row' }, 'Camera name', h('input', {
         type: 'text',
@@ -644,18 +647,88 @@ $('#btn-settings').addEventListener('click', () => {
         checked: !!st.guides,
         onchange: (e) => updateSettings(n, { guides: e.target.checked }),
       })),
-      adjustRow(n, st, 'brightness', 'Brightness'),
-      adjustRow(n, st, 'contrast', 'Contrast'),
+    ];
+
+    // Monitor emulation toggle (auto-learned from vendor monitor or configured via CLI)
+    if (st.learned) {
+      parts.push(
+        h('div', { class: 'set-subhead' }, 'Monitor emulation'),
+        h('label', { class: 'set-row' }, 'Run without vendor screen', h('input', {
+          type: 'checkbox',
+          class: 'switch',
+          checked: !!st.emulating,
+          onchange: (e) => updateSettings(n, { emulate: e.target.checked }).then(() => {
+            setTimeout(() => poll().then(buildSettingsBody), 300);
+          }),
+        }))
+      );
+    } else {
+      parts.push(
+        h('div', { class: 'set-note' },
+          'Power on the original monitor once for a few seconds to learn this camera for monitorless mode.')
+      );
+    }
+
+    // Real camera ISP settings (sent over the air in poll +16 when emulating)
+    if (st.emulating) {
+      parts.push(
+        h('div', { class: 'set-subhead' }, 'Camera sensor (ISP)'),
+        ispSliderRow(n, st, 'cam_brightness', 'Brightness'),
+        ispSliderRow(n, st, 'cam_contrast', 'Contrast'),
+        ispSliderRow(n, st, 'cam_saturation', 'Saturation'),
+        h('label', { class: 'set-row' }, '50 Hz anti-flicker', h('input', {
+          type: 'checkbox',
+          class: 'switch',
+          checked: !!st.flicker_50hz,
+          onchange: (e) => updateSettings(n, { flicker_50hz: e.target.checked }),
+        })),
+        h('div', { class: 'set-note' },
+          'Applied live on the camera sensor (~1 s); affects live view, recordings, and RTSP.')
+      );
+    }
+
+    // On-screen CSS display adjustments (works in both passive and emulated modes)
+    parts.push(
+      h('div', { class: 'set-subhead' }, 'Screen display'),
+      adjustRow(n, st, 'brightness', 'Screen brightness'),
+      adjustRow(n, st, 'contrast', 'Screen contrast'),
       h('div', { class: 'set-note' },
-        'Changes only how this screen shows the picture, not the camera.'),
-      h('div', { class: 'stats', 'data-stats': n }));
+        'Changes only how this screen shows the picture, not recordings or RTSP.'),
+      h('div', { class: 'stats', 'data-stats': n })
+    );
+
+    return h('div', { class: 'set-cam' }, ...parts);
   }));
   renderStats();
+}
+
+$('#btn-settings').addEventListener('click', () => {
+  buildSettingsBody();
   $('#set-dialog').showModal();
   wakeHud(true);
 });
 
 $('#set-dialog').addEventListener('close', () => wakeHud());
+
+// Camera hardware ISP slider (0..9, default 5).
+function ispSliderRow(n, st, key, label) {
+  const max = st.monitor_image_max ?? 9;
+  const val = st[key] ?? 5;
+  const out = h('output', {}, `${val}/${max}`);
+  const input = h('input', {
+    type: 'range', min: 0, max, step: 1, value: val,
+    oninput: (e) => {
+      out.textContent = `${e.target.value}/${max}`;
+    },
+    onchange: (e) => updateSettings(n, { [key]: Number(e.target.value) }),
+  });
+  const reset = h('button', {
+    type: 'button',
+    class: 'reset-btn',
+    onclick: () => { input.value = 5; input.dispatchEvent(new Event('input')); input.dispatchEvent(new Event('change')); },
+  }, 'Reset');
+  return h('label', { class: 'set-row' }, label, h('span', { class: 'adjust' }, input, out, reset));
+}
 
 // On-screen picture slider: previews while dragging, saves on release.
 function adjustRow(n, st, key, label) {
@@ -682,19 +755,29 @@ function adjustRow(n, st, key, label) {
   return h('label', { class: 'set-row' }, label, h('span', { class: 'adjust' }, input, out, reset));
 }
 
+function fmtUptime(s) {
+  if (s == null) return '';
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  return `${m}m${String(sec).padStart(2, '0')}s`;
+}
+
 function renderStats() {
   for (const el of document.querySelectorAll('[data-stats]')) {
     const st = cams.get(el.dataset.stats)?.status;
     if (!st) continue;
     const rssi = lastRadio?.rssi_dbm != null ? ` · ${lastRadio.rssi_dbm} dBm` : '';
-    const emu = lastRadio?.emulator ? ` · link ${lastRadio.emulator.phase}` : '';
+    const phy = st.tx_rate ? ` · ${st.tx_rate}` : '';
+    const emu = st.emulating && lastRadio?.emulator ? ` · link ${lastRadio.emulator.phase}` : '';
     const rate = st.streaming ? ` · ${st.fps} fps (${st.kbps} kbps)` : '';
     const bat = st.battery_level != null ? ` · ${batteryText(st)}` : '';
-    const fw = st.firmware ? ` · firmware ${st.firmware}` : '';
+    const up = st.uptime_s != null ? ` · up ${fmtUptime(st.uptime_s)}` : '';
+    const reb = st.reboots ? ` (${st.reboots} reboot${st.reboots === 1 ? '' : 's'})` : '';
+    const fw = st.firmware ? ` · fw ${st.firmware}` : '';
     const mon = st.monitor_brightness != null
-      ? ` · vendor monitor: brightness ${st.monitor_brightness}/${st.monitor_image_max}, contrast ${st.monitor_contrast}/${st.monitor_image_max}`
+      ? ` · vendor monitor: bri ${st.monitor_brightness}/${st.monitor_image_max}, con ${st.monitor_contrast}/${st.monitor_image_max}, sat ${st.monitor_saturation}/${st.monitor_image_max}`
       : '';
-    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online' : 'offline'}${rate}${rssi}${emu}${bat} · ` +
+    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online' : 'offline'}${rate}${rssi}${phy}${emu}${bat}${up}${reb} · ` +
       `${st.frames} frames · ${st.units_lost} lost · ${st.incomplete} damaged · ${st.idr} IDR${fw}${mon}`;
   }
 }

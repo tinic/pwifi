@@ -1,4 +1,6 @@
-use crate::emulator::{EmulatorConfig, MonitorEmulator, Templates};
+use crate::emulator::{
+    parse_mac, parse_pair_id, synthesize_templates, EmulatorConfig, MonitorEmulator, Templates,
+};
 use crate::fmp4::{
     build_frame_fragment, build_init_segment, build_media_fragment, frame_duration_90k,
     strip_start_code, us_to_90k, FragSample, SpsInfo,
@@ -17,7 +19,7 @@ use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
@@ -73,6 +75,46 @@ pub struct CameraSettings {
     pub brightness: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contrast: Option<u16>,
+    /// Whether to emulate the vendor monitor for this camera (`None` = inherit CLI `--emulate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulate: Option<bool>,
+    /// Camera hardware ISP settings sent in poll body +16 when emulating (0..=9, 5 default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cam_brightness: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cam_contrast: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cam_saturation: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flicker_50hz: Option<bool>,
+}
+
+impl CameraSettings {
+    pub fn isp_settings(&self) -> proto::ImageSettings {
+        proto::ImageSettings {
+            brightness: self
+                .cam_brightness
+                .unwrap_or(proto::IMAGE_LEVEL_DEFAULT)
+                .min(proto::IMAGE_LEVEL_MAX),
+            contrast: self
+                .cam_contrast
+                .unwrap_or(proto::IMAGE_LEVEL_DEFAULT)
+                .min(proto::IMAGE_LEVEL_MAX),
+            saturation: self
+                .cam_saturation
+                .unwrap_or(proto::IMAGE_LEVEL_DEFAULT)
+                .min(proto::IMAGE_LEVEL_MAX),
+            flicker_50hz: self.flicker_50hz.unwrap_or(false),
+        }
+    }
+}
+
+/// Auto-learned vendor monitor identity for one camera, persisted in `learned.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearnedCamera {
+    pub cam_addr1: String,
+    pub pair_id: String,
+    pub slot: u8,
 }
 
 /// On-screen brightness and contrast are limited to this range (percent).
@@ -89,6 +131,11 @@ pub struct SettingsPatch {
     pub guides: Option<bool>,
     pub brightness: Option<u16>,
     pub contrast: Option<u16>,
+    pub emulate: Option<bool>,
+    pub cam_brightness: Option<u8>,
+    pub cam_contrast: Option<u8>,
+    pub cam_saturation: Option<u8>,
+    pub flicker_50hz: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,6 +183,11 @@ pub struct CameraStatusJson {
     /// The solar panel reports sun.
     pub solar: Option<bool>,
     pub firmware: Option<String>,
+    /// Camera's own transmit PHY rate (e.g. "OFDM 36M") while online.
+    pub tx_rate: Option<String>,
+    /// Camera uptime in seconds (wraps every ~71.6 min) and detected reboot count.
+    pub uptime_s: Option<u32>,
+    pub reboots: u32,
     /// On-screen picture adjustment, percent.
     pub brightness: u16,
     pub contrast: u16,
@@ -143,7 +195,17 @@ pub struct CameraStatusJson {
     /// while one is heard polling it.
     pub monitor_brightness: Option<u8>,
     pub monitor_contrast: Option<u8>,
+    pub monitor_saturation: Option<u8>,
     pub monitor_image_max: u8,
+    /// Whether this camera's monitor identity is known (auto-learned or via CLI).
+    pub learned: bool,
+    /// Whether our built-in monitor emulator is actively polling this camera.
+    pub emulating: bool,
+    /// Hardware ISP settings sent by our emulator (0..=9, 5 default).
+    pub cam_brightness: u8,
+    pub cam_contrast: u8,
+    pub cam_saturation: u8,
+    pub flicker_50hz: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,6 +251,9 @@ pub struct CameraHubInner {
     pub recent_frames: VecDeque<(Instant, usize)>,
     /// Latest status frame from the camera.
     pub camera_status: Option<proto::CameraStatus>,
+    /// Previous uptime reading and detected reboot count.
+    pub last_uptime_us: Option<u32>,
+    pub reboots: u32,
     /// Image settings in the latest poll heard from a vendor monitor.
     pub monitor_image: Option<(Instant, proto::ImageSettings)>,
 }
@@ -231,6 +296,8 @@ impl CameraHub {
                 stats: ReasmStats::default(),
                 recent_frames: VecDeque::new(),
                 camera_status: None,
+                last_uptime_us: None,
+                reboots: 0,
                 monitor_image: None,
             }),
             rec_tx,
@@ -244,9 +311,18 @@ impl CameraHub {
         }
     }
 
-    /// Keep the latest battery level, solar flag and firmware the camera reported.
+    /// Keep the latest telemetry the camera reported and detect unexpected reboots.
     pub fn set_camera_status(&self, status: proto::CameraStatus) {
         if let Ok(mut g) = self.inner.write() {
+            if let Some(prev) = g.last_uptime_us {
+                // Uptime is a u32 microsecond counter (wraps at ~4295 s). A backwards
+                // jump well away from the wrap boundary indicates a camera reboot.
+                let near_wrap = prev > u32::MAX - 10_000_000 && status.uptime_us < 10_000_000;
+                if status.uptime_us + 1_000_000 < prev && !near_wrap {
+                    g.reboots = g.reboots.saturating_add(1);
+                }
+            }
+            g.last_uptime_us = Some(status.uptime_us);
             g.camera_status = Some(status);
         }
     }
@@ -393,7 +469,13 @@ impl CameraHub {
         (g.init_segment.clone(), g.hls_segments.iter().cloned().collect())
     }
 
-    pub fn status_json(&self, settings: &CameraSettings, now: Instant) -> CameraStatusJson {
+    pub fn status_json(
+        &self,
+        settings: &CameraSettings,
+        learned: bool,
+        emulating: bool,
+        now: Instant,
+    ) -> CameraStatusJson {
         let g = self.inner.read().unwrap();
         let online = now.saturating_duration_since(g.last_seen) < CAMERA_TIMEOUT;
         let streaming = now.saturating_duration_since(g.last_video) < CAMERA_TIMEOUT;
@@ -416,6 +498,7 @@ impl CameraHub {
             .monitor_image
             .filter(|(t, _)| now.saturating_duration_since(*t) < CAMERA_TIMEOUT)
             .map(|(_, img)| img);
+        let isp = settings.isp_settings();
         CameraStatusJson {
             name: self.name.clone(),
             pair_id: self.pair_id.clone(),
@@ -439,11 +522,21 @@ impl CameraHub {
             battery_max: proto::BATTERY_LEVEL_MAX,
             solar: cam.map(|c| c.solar),
             firmware: cam.map(|c| c.firmware.clone()),
+            tx_rate: cam.and_then(|c| proto::tx_rate_name(c.tx_rate).map(str::to_string)),
+            uptime_s: cam.map(|c| c.uptime_us / 1_000_000),
+            reboots: g.reboots,
             brightness: settings.brightness.unwrap_or(VIEW_ADJUST_DEFAULT),
             contrast: settings.contrast.unwrap_or(VIEW_ADJUST_DEFAULT),
             monitor_brightness: monitor.map(|m| m.brightness),
             monitor_contrast: monitor.map(|m| m.contrast),
+            monitor_saturation: monitor.map(|m| m.saturation),
             monitor_image_max: proto::IMAGE_LEVEL_MAX,
+            learned,
+            emulating,
+            cam_brightness: isp.brightness,
+            cam_contrast: isp.contrast,
+            cam_saturation: isp.saturation,
+            flicker_50hz: isp.flicker_50hz,
         }
     }
 }
@@ -454,8 +547,11 @@ pub struct AppState {
     pub record_segment_secs: u64,
     pub settings: RwLock<HashMap<String, CameraSettings>>,
     pub pair_to_name: RwLock<HashMap<String, String>>,
+    pub learned: RwLock<HashMap<String, LearnedCamera>>,
+    pub active_emu_pair: RwLock<Option<String>>,
     pub hubs: RwLock<HashMap<String, Arc<CameraHub>>>,
     pub radio: RwLock<InterfaceStatus>,
+    pub settings_gen: AtomicU64,
     pub shutdown: AtomicBool,
     rt_handle: tokio::runtime::Handle,
 }
@@ -471,18 +567,127 @@ impl AppState {
         let settings = load_json(&data_dir.join("settings.json")).unwrap_or_default();
         let pair_to_name: HashMap<String, String> =
             load_json(&data_dir.join("cameras.json")).unwrap_or_default();
+        let learned: HashMap<String, LearnedCamera> =
+            load_json(&data_dir.join("learned.json")).unwrap_or_default();
 
-        Arc::new(Self {
+        let st = Arc::new(Self {
             data_dir,
             retain_hours,
             record_segment_secs,
             settings: RwLock::new(settings),
             pair_to_name: RwLock::new(pair_to_name),
+            learned: RwLock::new(learned),
+            active_emu_pair: RwLock::new(None),
             hubs: RwLock::new(HashMap::new()),
             radio: RwLock::new(InterfaceStatus::default()),
+            settings_gen: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
             rt_handle,
-        })
+        });
+
+        // Pre-create hubs for previously learned cameras so they appear in Settings
+        // (and can be toggled into monitorless emulation even before they wake up).
+        let learned_pairs: Vec<String> = st.learned.read().unwrap().keys().cloned().collect();
+        for pair in learned_pairs {
+            st.get_or_create_hub(&pair);
+        }
+        st
+    }
+
+    /// Record a camera's monitor identity heard passively from a linked vendor monitor poll.
+    pub fn record_learned_monitor(&self, ident: proto::MonitorIdentity) {
+        let pair = ident.pair_id_hex();
+        let entry = LearnedCamera {
+            cam_addr1: ident.addr1_string(),
+            pair_id: pair.clone(),
+            slot: ident.slot,
+        };
+        let changed = {
+            let mut map = self.learned.write().unwrap();
+            if map.get(&pair) == Some(&entry) {
+                false
+            } else {
+                map.insert(pair.clone(), entry.clone());
+                let _ = save_json_atomic(&self.data_dir.join("learned.json"), &*map);
+                true
+            }
+        };
+        if changed {
+            eprintln!(
+                "pwifi: learned monitor identity for pair {} (addr1 {}, slot {})",
+                entry.pair_id, entry.cam_addr1, entry.slot
+            );
+            self.settings_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Seed a learned camera identity from CLI `--emulate` arguments.
+    pub fn seed_cli_emulate(&self, pair_id: String, cam_addr1: String, slot: u8) {
+        let entry = LearnedCamera {
+            cam_addr1,
+            pair_id: pair_id.clone(),
+            slot,
+        };
+        let mut map = self.learned.write().unwrap();
+        if map.get(&pair_id) != Some(&entry) {
+            map.insert(pair_id.clone(), entry);
+            let _ = save_json_atomic(&self.data_dir.join("learned.json"), &*map);
+        }
+        drop(map);
+        self.get_or_create_hub(&pair_id);
+        self.settings_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Resolve which camera (if any) should be emulated right now, along with its
+    /// templates and current ISP image settings.
+    pub fn desired_emulator(
+        &self,
+        cli_emu: &Option<(Templates, EmulatorConfig)>,
+    ) -> Option<(String, Templates, EmulatorConfig, proto::ImageSettings)> {
+        let settings = self.settings.read().unwrap();
+        let pair_to_name = self.pair_to_name.read().unwrap();
+        let learned = self.learned.read().unwrap();
+
+        let cli_pair = cli_emu.as_ref().map(|(t, _)| proto::pair_id_hex(&t.linked));
+        let default_cfg = cli_emu
+            .as_ref()
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default();
+
+        // 1. Any camera explicitly enabled via Settings (`emulate == Some(true)`).
+        let mut explicit: Vec<(&String, &String)> = pair_to_name.iter().collect();
+        explicit.sort_by(|a, b| a.1.cmp(b.1));
+        for (pair, name) in explicit {
+            let st = settings.get(name);
+            if st.and_then(|s| s.emulate) != Some(true) {
+                continue;
+            }
+            let isp = st.map(CameraSettings::isp_settings).unwrap_or_default();
+            if cli_pair.as_deref() == Some(pair.as_str()) {
+                if let Some((t, c)) = cli_emu {
+                    return Some((pair.clone(), t.clone(), c.clone(), isp));
+                }
+            }
+            if let Some(lc) = learned.get(pair) {
+                if let (Ok(cam), Ok(p)) = (parse_mac(&lc.cam_addr1), parse_pair_id(&lc.pair_id)) {
+                    let tmpl = synthesize_templates(cam, p, lc.slot);
+                    return Some((pair.clone(), tmpl, default_cfg, isp));
+                }
+            }
+        }
+
+        // 2. Fallback to CLI `--emulate` unless the user explicitly disabled it in Settings.
+        if let Some((t, c)) = cli_emu {
+            let pair = proto::pair_id_hex(&t.linked);
+            let name = pair_to_name.get(&pair);
+            let st = name.and_then(|n| settings.get(n));
+            if st.and_then(|s| s.emulate) != Some(false) {
+                let isp = st.map(CameraSettings::isp_settings).unwrap_or_default();
+                return Some((pair, t.clone(), c.clone(), isp));
+            }
+        }
+
+        None
     }
 
     /// The hub of an already-discovered camera, without creating one.
@@ -547,7 +752,19 @@ impl AppState {
             let v = v.clamp(VIEW_ADJUST_MIN, VIEW_ADJUST_MAX);
             (v != VIEW_ADJUST_DEFAULT).then_some(v)
         };
+        let isp_lvl = |v: u8| {
+            let v = v.min(proto::IMAGE_LEVEL_MAX);
+            (v != proto::IMAGE_LEVEL_DEFAULT).then_some(v)
+        };
         let mut s = self.settings.write().unwrap();
+        // Only one camera can be emulated at a time on a single radio; clear others if enabling.
+        if p.emulate == Some(true) {
+            for (k, v) in s.iter_mut() {
+                if k != &p.cam && v.emulate == Some(true) {
+                    v.emulate = Some(false);
+                }
+            }
+        }
         let entry = s.entry(p.cam).or_default();
         if let Some(l) = p.label {
             entry.label = l.chars().take(MAX_LABEL_CHARS).collect();
@@ -564,20 +781,41 @@ impl AppState {
         if let Some(c) = p.contrast {
             entry.contrast = adjust(c);
         }
-        save_json_atomic(&self.data_dir.join("settings.json"), &*s)
+        if let Some(em) = p.emulate {
+            entry.emulate = Some(em);
+        }
+        if let Some(cb) = p.cam_brightness {
+            entry.cam_brightness = isp_lvl(cb);
+        }
+        if let Some(cc) = p.cam_contrast {
+            entry.cam_contrast = isp_lvl(cc);
+        }
+        if let Some(cs) = p.cam_saturation {
+            entry.cam_saturation = isp_lvl(cs);
+        }
+        if let Some(fl) = p.flicker_50hz {
+            entry.flicker_50hz = fl.then_some(true);
+        }
+        let res = save_json_atomic(&self.data_dir.join("settings.json"), &*s);
+        self.settings_gen.fetch_add(1, Ordering::Relaxed);
+        res
     }
 
     pub fn status_snapshot(&self) -> StatusResponse {
         let now = Instant::now();
         let radio = self.radio.read().unwrap().clone();
         let settings = self.settings.read().unwrap().clone();
+        let learned = self.learned.read().unwrap().clone();
+        let active_emu = self.active_emu_pair.read().unwrap().clone();
         let hubs: Vec<Arc<CameraHub>> = self.hubs.read().unwrap().values().cloned().collect();
 
         let mut cameras: Vec<CameraStatusJson> = hubs
             .iter()
             .map(|h| {
                 let st = settings.get(&h.name).cloned().unwrap_or_default();
-                h.status_json(&st, now)
+                let is_learned = learned.contains_key(&h.pair_id);
+                let is_emulating = active_emu.as_deref() == Some(h.pair_id.as_str());
+                h.status_json(&st, is_learned, is_emulating, now)
             })
             .collect();
         cameras.sort_by(|a, b| a.name.cmp(&b.name));
@@ -912,10 +1150,39 @@ pub struct RadioConfig {
 /// Main dedicated OS thread for single-adapter WiFi capture, monitor emulation, and reassembly.
 pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
     let mut reasms: HashMap<String, Reassembler> = HashMap::new();
-    let mut emulator = cfg
-        .emulate
-        .as_ref()
-        .map(|(t, ec)| MonitorEmulator::new(t.clone(), ec.clone()));
+    let mut emulator: Option<MonitorEmulator> = None;
+    let mut applied_gen: u64 = 0;
+
+    let sync_emulator = |emu: &mut Option<MonitorEmulator>, last_gen: &mut u64| {
+        let gen = state.settings_gen.load(Ordering::Relaxed);
+        if gen == *last_gen {
+            return;
+        }
+        *last_gen = gen;
+        match state.desired_emulator(&cfg.emulate) {
+            Some((pair, tmpl, ecfg, isp)) => {
+                let same = emu.as_ref().map(|e| e.pair_id_hex() == pair).unwrap_or(false);
+                if !same {
+                    eprintln!("pwifi: starting monitor emulator for pair {}", pair);
+                    let mut m = MonitorEmulator::new(tmpl, ecfg);
+                    m.set_image_control(isp);
+                    *emu = Some(m);
+                } else if let Some(ref mut m) = emu {
+                    m.set_image_control(isp);
+                }
+                *state.active_emu_pair.write().unwrap() = Some(pair);
+            }
+            None => {
+                if emu.is_some() {
+                    eprintln!("pwifi: stopping monitor emulator (passive mode)");
+                    *emu = None;
+                }
+                *state.active_emu_pair.write().unwrap() = None;
+            }
+        }
+    };
+
+    sync_emulator(&mut emulator, &mut applied_gen);
 
     let start_epoch = Instant::now();
     let mut buf = vec![0u8; RX_BUF_LEN];
@@ -989,6 +1256,7 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
         let mut fatal_err = false;
 
         while !state.shutdown.load(Ordering::Relaxed) && !fatal_err {
+            sync_emulator(&mut emulator, &mut applied_gen);
             let mut timeout_ms = IDLE_POLL_MS;
             if let Some(ref mut emu) = emulator {
                 timeout_ms = emu.tick(Instant::now(), |frame, rate| {
@@ -1052,6 +1320,9 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                     }
                     if rt.is_tx_echo {
                         continue;
+                    }
+                    if let Some(ident) = proto::MonitorIdentity::from_poll(rt.frame) {
+                        state.record_learned_monitor(ident);
                     }
                     if let Some(img) = proto::ImageSettings::from_poll(rt.frame) {
                         // A vendor monitor polling one of our cameras.

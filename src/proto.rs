@@ -230,6 +230,8 @@ pub const CAMERA_STATUS_SOLAR: usize = 2;
 pub const CAMERA_STATUS_TX_RATE: usize = 13;
 /// Body offset of the byte the monitor echoes back at poll body +41.
 pub const CAMERA_STATUS_ECHO: usize = 53;
+/// Free-running microsecond uptime counter from camera power-on (u32 LE).
+pub const CAMERA_STATUS_UPTIME: usize = 54;
 pub const CAMERA_STATUS_MAGIC: Range<usize> = 48..52;
 pub const CAMERA_STATUS_MAGIC_VALUE: [u8; 4] = [0x78, 0x56, 0x34, 0x12];
 /// NUL-padded firmware version, e.g. `V0.33-250220`.
@@ -239,6 +241,26 @@ pub const CAMERA_STATUS_BATTERY: usize = 71;
 
 /// Highest battery level the camera reports (full).
 pub const BATTERY_LEVEL_MAX: u8 = 3;
+
+/// Camera transmit PHY rate names indexed by `CAMERA_STATUS_TX_RATE`.
+pub const TX_RATE_NAMES: [&str; 12] = [
+    "DSSS 1M",
+    "DSSS 2M",
+    "CCK 5.5M",
+    "CCK 11M",
+    "OFDM 6M",
+    "OFDM 9M",
+    "OFDM 12M",
+    "OFDM 18M",
+    "OFDM 24M",
+    "OFDM 36M",
+    "OFDM 48M",
+    "OFDM 54M",
+];
+
+pub fn tx_rate_name(idx: u8) -> Option<&'static str> {
+    TX_RATE_NAMES.get(idx as usize).copied()
+}
 
 /// What a camera reports about itself in its status frames.
 ///
@@ -252,6 +274,7 @@ pub struct CameraStatus {
     pub battery_level: Option<u8>,
     pub solar: bool,
     pub tx_rate: u8,
+    pub uptime_us: u32,
     pub firmware: String,
 }
 
@@ -276,6 +299,7 @@ impl CameraStatus {
             battery_level: (level <= BATTERY_LEVEL_MAX).then_some(level),
             solar: body[CAMERA_STATUS_SOLAR] != 0,
             tx_rate: body[CAMERA_STATUS_TX_RATE],
+            uptime_us: get_u32(body, CAMERA_STATUS_UPTIME),
             firmware: String::from_utf8_lossy(&fw[..fw_len]).into_owned(),
         })
     }
@@ -287,15 +311,63 @@ impl CameraStatus {
 
 /// Total length of a monitor poll frame (header included, FCS stripped).
 pub const MONITOR_POLL_LEN: usize = 148;
-/// Body offset of the image-control byte: brightness in the low nibble,
-/// contrast in the high nibble. The camera applies it live (FUN_a00b5248:
-/// `mars_SetBrightness` / `mars_SetContrast`).
+/// Body offset of the slot byte (`0xc0 | slot`).
+pub const POLL_SLOT: usize = 4;
+/// Body offset of the heard flag (`0` searching, `1` linked).
+pub const POLL_HEARD: usize = 5;
+/// Body offset of the image-control word: bits 0..3 brightness, 4..7 contrast,
+/// 8..11 saturation (each 0..=9, 5 default), bit 12 linked, bit 14 50 Hz flicker.
 pub const POLL_IMAGE_CTRL: usize = 16;
 /// Body offset of the slot's link state; `POLL_LINK_UP` once linked.
 pub const POLL_LINK_STATE: usize = 28;
 pub const POLL_LINK_UP: u8 = 3;
-/// Brightness and contrast run 0..=9; the camera ignores larger values.
+/// Brightness, contrast, and saturation run 0..=9; 5 is neutral.
 pub const IMAGE_LEVEL_MAX: u8 = 9;
+pub const IMAGE_LEVEL_DEFAULT: u8 = 5;
+const IMAGE_LINKED_BIT: u16 = 1 << 12;
+const IMAGE_FLICKER_50HZ_BIT: u16 = 1 << 14;
+const DISCOVERY_ADDR1: [u8; 6] = [0x01, 0, 0, 0, 0, 0];
+
+/// Camera identity extracted from a linked monitor poll (`MR6612`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorIdentity {
+    pub cam_addr1: [u8; 6],
+    pub pair_id: [u8; 4],
+    pub slot: u8,
+}
+
+impl MonitorIdentity {
+    /// Parse `(cam_addr1, pair_id, slot)` from a linked monitor poll frame.
+    pub fn from_poll(frame: &[u8]) -> Option<Self> {
+        if frame.len() < MONITOR_POLL_LEN || frame[0] != FC_MONITOR || !is_monitor(frame) {
+            return None;
+        }
+        if frame[ADDR1] == DISCOVERY_ADDR1 {
+            return None;
+        }
+        let body = &frame[DOT11_HDR_LEN..];
+        if body[POLL_HEARD] != 1 || body[POLL_LINK_STATE] != POLL_LINK_UP {
+            return None;
+        }
+        let mut cam_addr1 = [0u8; 6];
+        cam_addr1.copy_from_slice(&frame[ADDR1]);
+        let mut pair_id = [0u8; 4];
+        pair_id.copy_from_slice(&frame[PAIR_ID]);
+        Some(Self {
+            cam_addr1,
+            pair_id,
+            slot: body[POLL_SLOT] & 0x0f,
+        })
+    }
+
+    pub fn addr1_string(&self) -> String {
+        hex(&self.cam_addr1, ":")
+    }
+
+    pub fn pair_id_hex(&self) -> String {
+        hex(&self.pair_id, "")
+    }
+}
 
 /// The picture settings a monitor is sending to a linked camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +375,20 @@ pub struct ImageSettings {
     /// 0..=`IMAGE_LEVEL_MAX`; 5 is the default.
     pub brightness: u8,
     pub contrast: u8,
+    pub saturation: u8,
+    /// 50 Hz anti-flicker enable (tentative bit 14 from firmware).
+    pub flicker_50hz: bool,
+}
+
+impl Default for ImageSettings {
+    fn default() -> Self {
+        Self {
+            brightness: IMAGE_LEVEL_DEFAULT,
+            contrast: IMAGE_LEVEL_DEFAULT,
+            saturation: IMAGE_LEVEL_DEFAULT,
+            flicker_50hz: false,
+        }
+    }
 }
 
 impl ImageSettings {
@@ -316,12 +402,29 @@ impl ImageSettings {
         if body[POLL_LINK_STATE] != POLL_LINK_UP {
             return None;
         }
-        let b = body[POLL_IMAGE_CTRL];
+        let w = get_u16(body, POLL_IMAGE_CTRL);
         let s = Self {
-            brightness: b & 0x0f,
-            contrast: b >> 4,
+            brightness: (w & 0x0f) as u8,
+            contrast: ((w >> 4) & 0x0f) as u8,
+            saturation: ((w >> 8) & 0x0f) as u8,
+            flicker_50hz: (w & IMAGE_FLICKER_50HZ_BIT) != 0,
         };
-        (s.brightness <= IMAGE_LEVEL_MAX && s.contrast <= IMAGE_LEVEL_MAX).then_some(s)
+        (s.brightness <= IMAGE_LEVEL_MAX
+            && s.contrast <= IMAGE_LEVEL_MAX
+            && s.saturation <= IMAGE_LEVEL_MAX)
+            .then_some(s)
+    }
+
+    /// Encode into the linked poll body `+16` u16 word (preserving bit 12 linked flag).
+    pub fn encode_linked(&self) -> u16 {
+        let b = self.brightness.min(IMAGE_LEVEL_MAX) as u16;
+        let c = self.contrast.min(IMAGE_LEVEL_MAX) as u16;
+        let s = self.saturation.min(IMAGE_LEVEL_MAX) as u16;
+        let mut w = b | (c << 4) | (s << 8) | IMAGE_LINKED_BIT;
+        if self.flicker_50hz {
+            w |= IMAGE_FLICKER_50HZ_BIT;
+        }
+        w
     }
 }
 
@@ -415,13 +518,25 @@ mod tests {
     fn reads_image_settings_from_linked_poll() {
         let mut f = vec![0u8; MONITOR_POLL_LEN];
         f[0] = FC_MONITOR;
+        f[ADDR1].copy_from_slice(&[0x25, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        f[PAIR_ID].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
         f[ADDR3].copy_from_slice(MONITOR_TAG);
-        f[DOT11_HDR_LEN + POLL_IMAGE_CTRL] = 0x37;
+        f[DOT11_HDR_LEN + POLL_SLOT] = 0xc2;
+        f[DOT11_HDR_LEN + POLL_HEARD] = 1;
+        put_u16(&mut f, DOT11_HDR_LEN + POLL_IMAGE_CTRL, 0x5837);
         assert!(ImageSettings::from_poll(&f).is_none()); // not linked
+        assert!(MonitorIdentity::from_poll(&f).is_none()); // not linked
         f[DOT11_HDR_LEN + POLL_LINK_STATE] = POLL_LINK_UP;
         let s = ImageSettings::from_poll(&f).unwrap();
-        assert_eq!((s.brightness, s.contrast), (7, 3));
-        f[DOT11_HDR_LEN + POLL_IMAGE_CTRL] = 0x5a;
+        assert_eq!((s.brightness, s.contrast, s.saturation, s.flicker_50hz), (7, 3, 8, true));
+        assert_eq!(s.encode_linked(), 0x5837);
+        assert_eq!(ImageSettings::default().encode_linked(), 0x1555);
+        let id = MonitorIdentity::from_poll(&f).unwrap();
+        assert_eq!(id.slot, 2);
+        assert_eq!(id.pair_id_hex(), "aabbccdd");
+        assert_eq!(id.addr1_string(), "25:11:22:33:44:55");
+        assert_eq!(tx_rate_name(9), Some("OFDM 36M"));
+        put_u16(&mut f, DOT11_HDR_LEN + POLL_IMAGE_CTRL, 0x155a);
         assert!(ImageSettings::from_poll(&f).is_none()); // out of range
     }
 
