@@ -451,9 +451,9 @@ pub struct MonitorEmulator {
     last_vid: Instant,
     last_tick: Instant,
     next_poll: Instant,
-    last_linked_cnt: u32,
+    last_linked_us: Option<u32>,
     last_linked_tx: Instant,
-    tx_done_cnt: u32,
+    tx_done_us: Option<u32>,
     pub sent: u64,
     need_discovery: bool,
     seen_since_tick: bool,
@@ -487,9 +487,9 @@ impl MonitorEmulator {
             last_vid: now,
             last_tick: now,
             next_poll: now,
-            last_linked_cnt: 0,
+            last_linked_us: None,
             last_linked_tx: now,
-            tx_done_cnt: 0,
+            tx_done_us: None,
             sent: 0,
             need_discovery: true,
             seen_since_tick: false,
@@ -510,10 +510,8 @@ impl MonitorEmulator {
             return;
         }
         if is_tx_echo && frame.len() >= poll::LEN && is_monitor(frame) {
-            let c = get_u32(body(frame), poll::COUNTER);
-            if c > self.tx_done_cnt {
-                self.tx_done_cnt = c;
-            }
+            let b = body(frame);
+            self.tx_done_us = Some(get_u32(b, poll::TIMER_US));
             return;
         }
         if !is_camera(frame) {
@@ -555,7 +553,12 @@ impl MonitorEmulator {
         f[ADDR2_SEQ] = n;
         let b = body_mut(&mut f);
         b[poll::SLOT] = poll::SLOT_BASE | (self.slot & 0x0f);
-        put_u32(b, poll::COUNTER, self.cnt);
+        // Body +0 is a u8 poll counter; body +1 is the RF command code (must be 0
+        // during normal polling or the camera's FUN_a00b5248 skips ISP settings).
+        b[poll::COUNTER] = (self.cnt & 0xff) as u8;
+        b[poll::COUNTER + 1] = 0;
+        b[poll::COUNTER + 2] = 0;
+        b[poll::COUNTER + 3] = 0;
         put_u32(b, poll::TIMER_US, self.us);
         put_u32(b, poll::TOKEN, self.token);
         b[poll::ECHO] = self.echo;
@@ -621,7 +624,7 @@ impl MonitorEmulator {
             self.phase = Phase::Search;
             self.phase_at = now;
             self.rx_state = Received::default();
-            self.last_linked_cnt = 0;
+            self.last_linked_us = None;
             self.need_discovery = true;
             return 1;
         }
@@ -632,7 +635,7 @@ impl MonitorEmulator {
         }
 
         if self.phase == Phase::Linked {
-            let tx_clear = self.last_linked_cnt == 0 || self.tx_done_cnt >= self.last_linked_cnt;
+            let tx_clear = self.last_linked_us.is_none() || self.tx_done_us == self.last_linked_us;
             let chan_quiet = now.saturating_duration_since(self.last_vid) >= CHANNEL_QUIET;
             let wait_expired = now
                 .saturating_duration_since(self.last_linked_tx)
@@ -675,7 +678,7 @@ impl MonitorEmulator {
                 {
                     self.phase = Phase::Linked;
                     self.phase_at = Instant::now();
-                    self.last_linked_cnt = 0;
+                    self.last_linked_us = None;
                     self.last_linked_tx = Instant::now();
                     self.next_poll = Instant::now() + LINK_SETTLE;
                     eprintln!("pwifi: emulator linked, polling and acking");
@@ -700,7 +703,7 @@ impl MonitorEmulator {
                 std::thread::sleep(CTS_GAP);
                 send_fn(&self.tmap.cts, None);
 
-                self.last_linked_cnt = self.cnt;
+                self.last_linked_us = Some(self.us);
                 self.last_linked_tx = Instant::now();
                 self.cnt = self.cnt.wrapping_add(1);
                 self.n = self.n.wrapping_add(poll::SEQ_STEP);

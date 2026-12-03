@@ -193,7 +193,7 @@ Body, 124 bytes, offsets counted from byte 24. The `searching` column applies be
 
 | Offset | Meaning | searching | linked |
 |---|---|---|---|
-| +0 | u32 counter, +1 per poll cycle | 1, 2, 3 … | continues |
+| +0 | u8 poll counter (`0..255`), followed by `body[1]` = RF command code (`0x00` during normal polling; if non-zero, `FUN_a00b5248` dispatches `RF_CMD_*` and skips ISP updates), `body[2]` = command sequence, `body[3]` = `0x00` | `01 00 00 00` … | continues (`u8` wraps) |
 | +4 | slot: `c0`…`c3`, low nibble = slot number | | |
 | +5 | `01` once the camera has been heard | `00` | `01` |
 | +6 | u16 | `00 00` | `fe 0f` |

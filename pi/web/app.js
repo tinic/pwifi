@@ -331,6 +331,7 @@ class Player {
   apply(st) {
     this.tag.textContent = st.label || st.name;
     this.el.classList.toggle('mirror', !!st.mirror);
+    this.el.classList.toggle('flip', !!st.flip);
     this.guides.style.display = st.guides ? '' : 'none';
     const b = st.brightness ?? 100, c = st.contrast ?? 100;
     this.video.style.filter = b === 100 && c === 100 ? '' : `brightness(${b}%) contrast(${c}%)`;
@@ -472,6 +473,7 @@ function render() {
   // Quick-toggle dock states
   $('#btn-guides').setAttribute('aria-pressed', !!cur?.guides);
   $('#btn-mirror').setAttribute('aria-pressed', !!cur?.mirror);
+  $('#btn-flip').setAttribute('aria-pressed', !!cur?.flip);
   $('#btn-fit').setAttribute('aria-pressed', ui.fit === 'contain');
   $('#fit-label').textContent = ui.fit === 'cover' ? 'Fill' : 'Fit';
 
@@ -521,6 +523,16 @@ $('#btn-mirror').addEventListener('click', () => {
   render();
   wakeHud();
   updateSettings(cur.name, { mirror: cur.mirror });
+});
+
+$('#btn-flip').addEventListener('click', () => {
+  const cur = activeCam()?.status;
+  if (!cur) return;
+  cur.flip = !cur.flip;
+  activeCam().player.apply(cur);
+  render();
+  wakeHud();
+  updateSettings(cur.name, { flip: cur.flip });
 });
 
 $('#btn-fit').addEventListener('click', () => {
@@ -635,11 +647,17 @@ function buildSettingsBody() {
         placeholder: 'e.g. Rear, Hitch, Trailer',
         onchange: (e) => updateSettings(n, { label: e.target.value }),
       })),
-      h('label', { class: 'set-row' }, 'Mirror image', h('input', {
+      h('label', { class: 'set-row' }, 'Mirror left / right', h('input', {
         type: 'checkbox',
         class: 'switch',
         checked: !!st.mirror,
         onchange: (e) => updateSettings(n, { mirror: e.target.checked }),
+      })),
+      h('label', { class: 'set-row' }, 'Flip up / down', h('input', {
+        type: 'checkbox',
+        class: 'switch',
+        checked: !!st.flip,
+        onchange: (e) => updateSettings(n, { flip: e.target.checked }),
       })),
       h('label', { class: 'set-row' }, 'Parking guide lines', h('input', {
         type: 'checkbox',

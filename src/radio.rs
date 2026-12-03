@@ -68,6 +68,8 @@ pub struct CameraSettings {
     #[serde(default)]
     pub mirror: bool,
     #[serde(default)]
+    pub flip: bool,
+    #[serde(default)]
     pub guides: bool,
     /// On-screen picture adjustment in percent (CSS filter); `None` is 100.
     /// This only changes how the web player shows the video.
@@ -128,6 +130,7 @@ pub struct SettingsPatch {
     pub cam: String,
     pub label: Option<String>,
     pub mirror: Option<bool>,
+    pub flip: Option<bool>,
     pub guides: Option<bool>,
     pub brightness: Option<u16>,
     pub contrast: Option<u16>,
@@ -162,6 +165,7 @@ pub struct CameraStatusJson {
     pub pair_id: String,
     pub label: String,
     pub mirror: bool,
+    pub flip: bool,
     pub guides: bool,
     pub online: bool,
     pub streaming: bool,
@@ -504,6 +508,7 @@ impl CameraHub {
             pair_id: self.pair_id.clone(),
             label: settings.label.clone(),
             mirror: settings.mirror,
+            flip: settings.flip,
             guides: settings.guides,
             online,
             streaming,
@@ -771,6 +776,9 @@ impl AppState {
         }
         if let Some(m) = p.mirror {
             entry.mirror = m;
+        }
+        if let Some(f) = p.flip {
+            entry.flip = f;
         }
         if let Some(g) = p.guides {
             entry.guides = g;

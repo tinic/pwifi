@@ -70,6 +70,14 @@ html, body {
   transform: scaleX(-1);
 }
 
+.tile.flip video {
+  transform: scaleY(-1);
+}
+
+.tile.mirror.flip video {
+  transform: scale(-1, -1);
+}
+
 .tile .msg {
   position: absolute;
   inset: 0;

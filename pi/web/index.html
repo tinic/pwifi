@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=6">
+<link rel="stylesheet" href="style.css?v=7">
 <title>pwifi HUD</title>
 </head>
 <body class="hud-awake">
@@ -48,9 +48,13 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20L9 4M19 20L15 4M7.5 14h9M6.3 18h11.4M8.5 10h7"/></svg>
       <span>Guides</span>
     </button>
-    <button id="btn-mirror" class="hud-btn" title="Mirror image" aria-pressed="false">
+    <button id="btn-mirror" class="hud-btn" title="Mirror left/right" aria-pressed="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M8 7l-5 5 5 5V7zM16 7l5 5-5 5V7z"/></svg>
       <span>Mirror</span>
+    </button>
+    <button id="btn-flip" class="hud-btn" title="Flip up/down" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h18M7 8l5-5 5 5H7zM7 16l5 5 5-5H7z"/></svg>
+      <span>Flip</span>
     </button>
     <button id="btn-fit" class="hud-btn" title="Toggle Fill / Fit" aria-pressed="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg>
@@ -108,6 +112,6 @@
   <p class="hint">Tip: tap anywhere on the video to show or hide controls. Add this page to your home screen for full-screen kiosk mode.</p>
 </dialog>
 
-<script src="app.js?v=6"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>
