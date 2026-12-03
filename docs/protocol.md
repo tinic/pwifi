@@ -200,7 +200,7 @@ Body, 124 bytes, offsets counted from byte 24. The `searching` column applies be
 | +8 | u16 | `00 00` | `00 10` |
 | +10 | u16: µs until the camera's reply window | 4984 … 800 | 712 / 800 |
 | +12 | four bytes, zero | | |
-| +16 | u16 | `55 05` | `55 15` |
+| +16 | image control: low nibble brightness, high nibble contrast, each 0–9 (5 = default; the camera applies changes live, about once a second). +17 is `05` searching, `15` linked. | `55 05` | `55 15` |
 | +20 | u32 µs timer | runs | runs |
 | +24 | `0d 00 00 50` | | |
 | +28 | link state (see above) | `00` | `03` |

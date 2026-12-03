@@ -282,6 +282,50 @@ impl CameraStatus {
 }
 
 // ---------------------------------------------------------------------------
+// Monitor poll frame (read-only here; the emulator builds its own)
+// ---------------------------------------------------------------------------
+
+/// Total length of a monitor poll frame (header included, FCS stripped).
+pub const MONITOR_POLL_LEN: usize = 148;
+/// Body offset of the image-control byte: brightness in the low nibble,
+/// contrast in the high nibble. The camera applies it live (FUN_a00b5248:
+/// `mars_SetBrightness` / `mars_SetContrast`).
+pub const POLL_IMAGE_CTRL: usize = 16;
+/// Body offset of the slot's link state; `POLL_LINK_UP` once linked.
+pub const POLL_LINK_STATE: usize = 28;
+pub const POLL_LINK_UP: u8 = 3;
+/// Brightness and contrast run 0..=9; the camera ignores larger values.
+pub const IMAGE_LEVEL_MAX: u8 = 9;
+
+/// The picture settings a monitor is sending to a linked camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSettings {
+    /// 0..=`IMAGE_LEVEL_MAX`; 5 is the default.
+    pub brightness: u8,
+    pub contrast: u8,
+}
+
+impl ImageSettings {
+    /// Read the image settings from a monitor poll to a linked camera. Polls
+    /// for empty or not-yet-linked slots return `None`.
+    pub fn from_poll(frame: &[u8]) -> Option<Self> {
+        if frame.len() < MONITOR_POLL_LEN || frame[0] != FC_MONITOR || !is_monitor(frame) {
+            return None;
+        }
+        let body = &frame[DOT11_HDR_LEN..];
+        if body[POLL_LINK_STATE] != POLL_LINK_UP {
+            return None;
+        }
+        let b = body[POLL_IMAGE_CTRL];
+        let s = Self {
+            brightness: b & 0x0f,
+            contrast: b >> 4,
+        };
+        (s.brightness <= IMAGE_LEVEL_MAX && s.contrast <= IMAGE_LEVEL_MAX).then_some(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // HEVC NAL unit types the stream carries as separate frames
 // ---------------------------------------------------------------------------
 
@@ -365,6 +409,20 @@ mod tests {
         f[ADDR2_ROLE] = 0x50;
         assert!(CameraStatus::parse(&f).is_none());
         assert!(CameraStatus::parse(&status_frame(3, 0)[..95]).is_none());
+    }
+
+    #[test]
+    fn reads_image_settings_from_linked_poll() {
+        let mut f = vec![0u8; MONITOR_POLL_LEN];
+        f[0] = FC_MONITOR;
+        f[ADDR3].copy_from_slice(MONITOR_TAG);
+        f[DOT11_HDR_LEN + POLL_IMAGE_CTRL] = 0x37;
+        assert!(ImageSettings::from_poll(&f).is_none()); // not linked
+        f[DOT11_HDR_LEN + POLL_LINK_STATE] = POLL_LINK_UP;
+        let s = ImageSettings::from_poll(&f).unwrap();
+        assert_eq!((s.brightness, s.contrast), (7, 3));
+        f[DOT11_HDR_LEN + POLL_IMAGE_CTRL] = 0x5a;
+        assert!(ImageSettings::from_poll(&f).is_none()); // out of range
     }
 
     #[test]

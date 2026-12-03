@@ -332,6 +332,8 @@ class Player {
     this.tag.textContent = st.label || st.name;
     this.el.classList.toggle('mirror', !!st.mirror);
     this.guides.style.display = st.guides ? '' : 'none';
+    const b = st.brightness ?? 100, c = st.contrast ?? 100;
+    this.video.style.filter = b === 100 && c === 100 ? '' : `brightness(${b}%) contrast(${c}%)`;
   }
 }
 
@@ -564,8 +566,8 @@ async function poll() {
         cams.set(c.name, e);
         $('#stage').append(e.player.el);
       }
-      e.status = c;
-      e.player.apply(c);
+      e.status = { ...c, ...e.adjust };
+      e.player.apply(e.status);
     }
     render();
     if ($('#set-dialog').open) renderStats();
@@ -642,6 +644,10 @@ $('#btn-settings').addEventListener('click', () => {
         checked: !!st.guides,
         onchange: (e) => updateSettings(n, { guides: e.target.checked }),
       })),
+      adjustRow(n, st, 'brightness', 'Brightness'),
+      adjustRow(n, st, 'contrast', 'Contrast'),
+      h('div', { class: 'set-note' },
+        'Changes only how this screen shows the picture, not the camera.'),
       h('div', { class: 'stats', 'data-stats': n }));
   }));
   renderStats();
@@ -650,6 +656,31 @@ $('#btn-settings').addEventListener('click', () => {
 });
 
 $('#set-dialog').addEventListener('close', () => wakeHud());
+
+// On-screen picture slider: previews while dragging, saves on release.
+function adjustRow(n, st, key, label) {
+  const out = h('output', {}, `${st[key] ?? 100}%`);
+  const input = h('input', {
+    type: 'range', min: 50, max: 200, step: 5, value: st[key] ?? 100,
+    oninput: (e) => {
+      const cur = cams.get(n);
+      if (!cur) return;
+      // Held until saved, so a status poll mid-drag does not snap it back.
+      cur.adjust = { ...cur.adjust, [key]: Number(e.target.value) };
+      cur.status = { ...cur.status, ...cur.adjust };
+      out.textContent = `${e.target.value}%`;
+      cur.player.apply(cur.status);
+    },
+    onchange: (e) => updateSettings(n, { [key]: Number(e.target.value) })
+      .finally(() => { const cur = cams.get(n); if (cur?.adjust) delete cur.adjust[key]; }),
+  });
+  const reset = h('button', {
+    type: 'button',
+    class: 'reset-btn',
+    onclick: () => { input.value = 100; input.dispatchEvent(new Event('input')); input.dispatchEvent(new Event('change')); },
+  }, 'Reset');
+  return h('label', { class: 'set-row' }, label, h('span', { class: 'adjust' }, input, out, reset));
+}
 
 function renderStats() {
   for (const el of document.querySelectorAll('[data-stats]')) {
@@ -660,8 +691,11 @@ function renderStats() {
     const rate = st.streaming ? ` · ${st.fps} fps (${st.kbps} kbps)` : '';
     const bat = st.battery_level != null ? ` · ${batteryText(st)}` : '';
     const fw = st.firmware ? ` · firmware ${st.firmware}` : '';
+    const mon = st.monitor_brightness != null
+      ? ` · vendor monitor: brightness ${st.monitor_brightness}/${st.monitor_image_max}, contrast ${st.monitor_contrast}/${st.monitor_image_max}`
+      : '';
     el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online' : 'offline'}${rate}${rssi}${emu}${bat} · ` +
-      `${st.frames} frames · ${st.units_lost} lost · ${st.incomplete} damaged · ${st.idr} IDR${fw}`;
+      `${st.frames} frames · ${st.units_lost} lost · ${st.incomplete} damaged · ${st.idr} IDR${fw}${mon}`;
   }
 }
 

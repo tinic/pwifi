@@ -578,6 +578,45 @@ dialog.sheet::backdrop {
   padding: 10px 14px;
 }
 
+/* On-screen brightness / contrast */
+.adjust {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  max-width: 360px;
+  min-width: 0;
+}
+.adjust input[type=range] {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  accent-color: var(--accent);
+}
+.adjust output {
+  width: 4.2ch;
+  text-align: right;
+  color: var(--dim);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.reset-btn {
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1.5px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  cursor: pointer;
+}
+.set-note {
+  color: var(--dim);
+  font-size: 14px;
+  margin: -2px 0 4px;
+}
+
 /* Touch pill switch */
 .switch {
   appearance: none;
