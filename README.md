@@ -9,8 +9,8 @@ Watch and record **VEKOOTO VK7Pro** (and other Mars Semiconductor "pWiFi") wirel
 
 Everything ships as a **single statically linked Rust binary** (`pwifi`) with no external media server or Python runtime required:
 
-- **Live browser viewer (port 80)** — single camera, picture-in-picture, multi-camera grid, mirror toggle, parking guide lines, and instant `<1 s` startup via cached GOP replay (native H.265 MSE over WebSocket, automatic on-demand H.264 fallback via `ffmpeg`, and native HLS for Safari).
-- **Optional monitor emulator** — talks directly to the camera on channel 14 so you can leave the original vendor screen unplugged.
+- **Live browser viewer (port 80)** — full-bleed touch HUD with single camera, picture-in-picture, multi-camera grid, horizontal mirror, vertical flip, parking guide lines, live camera sensor (ISP) controls, battery/solar/RSSI telemetry, and instant `<1 s` startup via cached GOP replay (native H.265 MSE over WebSocket, automatic on-demand H.264 fallback via `ffmpeg`, and native HLS for Safari).
+- **Optional multi-camera monitor emulator** — talks directly to 1–N cameras round-robin on channel 14 so you can leave the original vendor screen unplugged.
 - **Continuous recording** — crash-safe 10-minute fragmented MP4 files with automatic 24-hour retention plus automatic oldest-file cleanup at 80% disk usage, playable, downloadable, and clearable in the browser.
 - **RTSP server (port 8554)** — standard `rtsp://<host>:8554/cam1` HEVC stream for VLC, Home Assistant, Frigate, or any NVR.
 
@@ -76,7 +76,7 @@ By default `pwifi` listens passively while the vendor monitor stays powered on. 
    sudo pwifi listen --seconds 10
    ```
 
-2. Copy the printed `PWIFI_ARGS="..."` line (from the `MON` frame's camera address, pair ID, and slot) into `/etc/default/pwifi`, turn off the vendor monitor, and restart:
+2. Copy the printed `PWIFI_ARGS="..."` line into `/etc/default/pwifi` (repeatable `--emulate <addr1>,<pair_id>,<slot>` for multiple cameras), turn off the vendor monitor, and restart:
 
    ```sh
    sudo systemctl restart pwifi
@@ -87,10 +87,10 @@ By default `pwifi` listens passively while the vendor monitor stays powered on. 
 | Command | Description |
 |---|---|
 | `pwifi run [OPTIONS]` | Run the single-adapter WiFi receiver, optional monitor emulator, recorder, web server (`:80`), and RTSP server (`:8554`). |
-| `pwifi listen [--seconds 10]` | Passively scan channel 14 and print heard cameras (`addr1`, `pair` ID, RSSI). |
+| `pwifi listen [--seconds 10]` | Passively scan channel 14 and print heard cameras (`addr1`, `pair` ID, RSSI, battery/firmware) and ready-to-copy `--emulate` flags. |
 | `pwifi extract <in.pcap> [out] [--mp4] [--list] [--camera <pair>]` | Extract H.265 video (raw Annex-B or fragmented MP4) per camera from a radiotap capture and print packet/loss statistics. |
 
-Run `pwifi <subcommand> --help` for all options (`--port`, `--rtsp-port`, `--data-dir`, `--retain-hours`, `--iface`, `--emulate`, etc.).
+Run `pwifi <subcommand> --help` for all options (`--port`, `--rtsp-port`, `--data-dir`, `--retain-hours`, `--segment-secs`, `--iface`, `--emulate`, etc.).
 
 ## Compatible Hardware
 

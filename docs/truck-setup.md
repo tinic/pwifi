@@ -1,128 +1,119 @@
-# Truck setup: Raspberry Pi receiver + tablet in the cab
+# Truck setup: Raspberry Pi + in-cab tablet
 
-This guide turns a Raspberry Pi into a receiver, recorder, and browser HUD for VK7Pro / pWiFi cameras:
-
-- **the Pi** sits near the cameras (for example behind the rear seat or in the bed),
-  - listens to the cameras on channel 14 using a single USB WiFi adapter,
-  - optionally replaces the original vendor monitor via built-in monitor emulation,
-  - continuously records 10-minute fMP4 segments to SD card or USB SSD,
-  - serves the full-bleed touch web HUD (`:80`) and RTSP streams (`:8554`),
-  - optionally broadcasts its own 5 GHz WiFi access point (`10.42.0.1`);
-- **a tablet in the cab** (Android or iPad) shows the cameras full screen in a browser like an app;
-- **your phone and laptop** can join the same network to watch live or download recordings.
+This guide covers installing `pwifi` on a Raspberry Pi mounted near your cameras (behind the rear seat, in the bed, or in a trailer) and viewing the live HUD on a tablet or phone in the cab.
 
 ```
- cameras ))) ch 14 )))  [USB WiFi adapter (e.g. MT7601U)]
+ cameras ))) ch 14 )))  [USB WiFi adapter (MT7601U)]
                                |
-                        Raspberry Pi  -- records to SD card / SSD
+                        Raspberry Pi  ── records fMP4 to SD / SSD
                                |
-                    WiFi access point "pwifi-cams" (5 GHz)
+                    5 GHz WiFi AP "pwifi-cams" (10.42.0.1)
                      /           |            \
-              tablet (cab)    iPhone        laptop
+              tablet (cab)     phone        laptop
 ```
 
-## Passive mode vs. running without the original monitor
+---
 
-In this system the camera never transmits on its own — it only answers the monitor's channel-14 polls. You have two choices:
-
-1. **Passive mode (default):** keep the original vendor monitor powered (it can be tucked behind a seat or in the bed on the same switched 12 V feed). The Pi only listens and never transmits.
-2. **Monitor emulation (optional):** leave the original monitor unplugged and let `pwifi` run the channel-14 link itself (requires an adapter that supports packet injection, such as an MT7601U).
-   - Power on the original monitor and camera together for a few seconds while `pwifi` is running so `pwifi` auto-learns the camera's identity into `/var/lib/pwifi/learned.json`.
-   - Turn off the vendor monitor, open **Settings** in the web HUD, and turn on **Run without vendor screen** (or pass `--emulate` in `/etc/default/pwifi`).
-   - **Legal note:** channel 14 (2484 MHz) is outside the 2.4 GHz licence-exempt band in the US, Canada, and Europe. Passive listening does not transmit; monitor emulation does. Check your local radio regulations before enabling it.
-
-See [monitor-emulation.md](monitor-emulation.md) for protocol and tuning details.
-
-## Hardware
+## Hardware & placement
 
 | Part | Recommendation | Notes |
 |---|---|---|
-| Raspberry Pi | **Pi 3B+, Pi 4, or Pi 5** (64-bit) | Native H.265 streaming uses ~1–2% CPU on a Pi 3B+ (~3.3 MB RAM). On-demand H.264 transcoding (only for browsers without HEVC) uses more CPU — one camera at a time on a Pi 3B+, more on a Pi 4/5. |
-| Power | Hard-wired 12 V → 5 V converter: **5 V 3 A** for a Pi 3/4, **5 V 5 A** for a Pi 5 | Weak supplies cause undervoltage, which hurts WiFi stability. Switch it with ignition or use a battery protector. |
-| USB WiFi adapter | **MT7601U** (`148f:7601`, generic "150 Mbps" USB dongle) | Supported in mainline Linux, tunes to channel 14 (`iw reg set JP`), and supports packet injection for monitor emulation with 0 lost units in testing. Any other single USB adapter that supports channel-14 monitor mode also works for passive listening (`--iface` to override). |
-| Storage | SD card or USB SSD for recordings | Roughly 0.3–0.6 GB per camera per day for a mostly still scene; more with motion. |
-| Cooling | Heatsink case or small fan | A closed cab gets hot in summer. |
-| Tablet | Any recent Android tablet or iPad | Chrome on Android, Safari on iPad/iPhone. |
+| **Raspberry Pi** | **Pi 3B+, Pi 4, or Pi 5** (64-bit) | Native H.265 streaming uses ~1.3% total CPU and ~3.3 MB RAM on a Pi 3B+. On-demand H.264 fallback (only for browsers without HEVC) uses more CPU — 1 camera on a Pi 3B+, multiple on a Pi 4/5. |
+| **Power** | Hard-wired 12 V → 5 V buck converter (**5 V 3 A** for Pi 3/4, **5 V 5 A** for Pi 5) | Weak supplies cause undervoltage and WiFi dropouts. Wire to switched ignition or a low-voltage cutoff. |
+| **USB WiFi adapter** | **MT7601U** (`148f:7601`, generic "150 Mbps" USB dongle) | Mainline Linux driver, tunes to channel 14 (`iw reg set JP`), and supports packet injection for monitor emulation with 0 lost units. Any other single USB adapter supporting channel-14 monitor mode works for passive listening (`--iface` to override). |
+| **Storage** | SD card or USB SSD | ~0.3–0.6 GB per camera per day on a mostly static scene; more with motion. Automatic cleanup prunes oldest files at **80% disk usage**. |
+| **Cooling** | Heatsink case or small fan | Cab/trunk interiors get hot in summer. |
+| **Display** | Android tablet or iPad/iPhone | Chrome on Android, Safari on iOS/iPadOS. |
 
-**Adapter placement:** within a few metres of the cameras is plenty. Extremely close (around 0 dBm RSSI) can overload the front end and cause packet errors; a short USB extension cable helps position the dongle cleanly.
+**Dongle placement:** A few metres from the camera is ideal. Placing the dongle right on top of the camera (~0 dBm RSSI) can overload the receiver front end; a short USB extension cable helps position it cleanly.
 
-## Install
+---
 
-### Option A — Prebuilt `.deb` package (Recommended)
+## Install on Raspberry Pi OS (64-bit)
 
-On Raspberry Pi OS (64-bit, Lite is fine), download the latest `arm64` `.deb` from [GitHub Releases](https://github.com/tinic/pwifi/releases/latest) and install it:
+1. Download the latest `arm64` `.deb` from [**GitHub Releases**](https://github.com/tinic/pwifi/releases/latest) and install it:
 
-```sh
-sudo apt install ./pwifi_*_arm64.deb
-```
+   ```sh
+   sudo apt install ./pwifi_*_arm64.deb
+   ```
 
-Optional: create a 5 GHz WPA2 WiFi access point (`10.42.0.1`) on the Pi's built-in `wlan0` with DHCP for your tablet, phone, and laptop:
+   This installs `/usr/bin/pwifi`, keeps NetworkManager off USB monitor dongles, and enables `pwifi.service` on boot.
 
-```sh
-sudo pwifi-setup-ap pwifi-cams 'choose-a-password'
-```
+2. *(Optional)* Broadcast a 5 GHz WPA2 WiFi network (`10.42.0.1`) from the Pi's built-in `wlan0` for your tablet and phone:
 
-### Option B — Build from source
+   ```sh
+   sudo pwifi-setup-ap pwifi-cams 'choose-a-password'
+   ```
 
-```sh
-rustup target add aarch64-unknown-linux-musl
-cargo build --release --target aarch64-unknown-linux-musl
-./packaging/build-deb.sh --arch arm64 --binary target/aarch64-unknown-linux-musl/release/pwifi
-```
+3. Verify the service is running:
 
-Installing the package places `/usr/bin/pwifi`, keeps NetworkManager off the USB WiFi monitor dongle, and enables the single `pwifi.service` systemd unit.
+   ```sh
+   systemctl status pwifi
+   journalctl -u pwifi -f
+   ```
 
-Check status and logs with:
+Optional CLI flags (e.g. `--iface`, `--retain-hours`, `--segment-secs`, `--emulate`) can be set in `/etc/default/pwifi` as `PWIFI_ARGS="..."` (preserved across `.deb` upgrades).
 
-```sh
-systemctl status pwifi
-journalctl -u pwifi -f
-```
+---
 
-Optional CLI flags (such as `--iface`, `--retain-hours`, or `--emulate ...`) can be placed in `/etc/default/pwifi` as `PWIFI_ARGS="..."`.
+## Passive mode vs. without the vendor monitor
 
-## Using it
+Because pWiFi cameras only transmit when polled by a monitor:
 
-1. Connect the tablet, phone, or laptop to the `pwifi-cams` WiFi.
-2. Open **http://10.42.0.1/** (or `http://<hostname>.local/` on a LAN).
-3. On the tablet, use the browser menu's **Add to Home screen** so it launches full screen like an app.
+- **Passive mode (default):** Leave the original vendor monitor powered (tucked behind a seat or in the bed on switched 12 V). The Pi only listens and never transmits.
+- **Monitor emulation (optional):** Leave the original monitor unplugged and let `pwifi` poll your camera(s) directly:
+  1. Power on the vendor monitor and camera(s) once for a few seconds while `pwifi` is running so identities are auto-learned into `/var/lib/pwifi/learned.json`.
+  2. Turn off the vendor monitor, open **Settings** in the HUD, and toggle **Run without vendor screen** on for each camera.
+  3. See [monitor-emulation.md](monitor-emulation.md) for CLI options, tuning details, and local radio regulation notes.
 
-The full-bleed touch HUD includes:
+---
 
-- **Auto-hiding bottom dock:** tap the video to show/hide controls; swipe left/right to switch cameras when multiple are online.
-- **Top telemetry pills:** camera status + FPS, 3-cell battery + solar indicator, and RSSI signal bars.
-- **Layouts (1 / PiP / Grid):** single camera full screen, picture-in-picture (tap inset to swap), or multi-camera grid; **Fill / Fit** scaling; **Pop out** browser PiP.
-- **Mirror, Flip, Guides:** horizontal mirror, vertical flip, and parking guide lines per camera.
-- **Settings:** camera label, monitor emulation toggle (**Run without vendor screen**), live camera hardware sensor controls (brightness / contrast / saturation / 50 Hz anti-flicker when emulating), and on-screen display adjustments.
-- **Recordings:** browse, play, or download recorded MP4 clips per camera.
+## Using the in-cab HUD
 
-Startup is `<1 s` thanks to cached GOP replay (the server immediately delivers the latest keyframe + frames up to live so you don't wait 15 seconds for the next IDR).
+1. Join the `pwifi-cams` WiFi network on your tablet or phone.
+2. Open **`http://10.42.0.1/`** (or **`http://<hostname>.local/`** on a LAN).
+3. Use the browser menu's **Add to Home screen** to launch full screen like a native kiosk app.
 
-Other players: `rtsp://10.42.0.1:8554/cam1` works in VLC, Home Assistant, Frigate, and standard NVRs.
+HUD controls:
+- **Full-bleed stage:** Tap the video to show/hide the bottom dock (auto-hides after 5 s); swipe left/right to switch cameras when multiple are online.
+- **Top telemetry pills:** Live status dot + camera name + FPS, 3-cell battery + solar indicator, and RSSI signal bars.
+- **Bottom dock:** **Guides** (parking lines), **Mirror** (left/right), **Flip** (up/down), **Fill / Fit**, **Single / PiP / Grid** layout (when >1 camera is online; tap the PiP inset to swap), **Rec** (recordings), **Set** (settings), and **Full** (fullscreen).
+- **Settings:** Camera label, mirror/flip/guides, **Run without vendor screen** toggle, live **Camera sensor (ISP)** controls (brightness, contrast, saturation, 50 Hz anti-flicker when emulating), and on-screen CSS brightness/contrast.
+- **Recordings:** Play, download, delete individual clips, or **Clear all** for a camera, with a live disk-usage meter.
 
-## Video formats and browsers
+Live startup takes `<1 s` via cached GOP replay (no waiting 15–18 s for the next keyframe). External players (VLC, Home Assistant, Frigate, NVRs) can connect to **`rtsp://10.42.0.1:8554/cam1`** (`cam2`, …).
 
-The cameras send 1280×720 H.265 (HEVC) at 30 fps. The web app selects the best path automatically:
+---
 
-1. **WebSocket H.265 MSE (`/ws/camN`):** zero transcoding, lowest CPU and latency on Chrome, Edge, and Safari devices with hardware HEVC decoding.
-2. **WebSocket H.264 MSE (`/ws/camN_h264`):** automatic on-demand `ffmpeg` transcode only while a browser without HEVC support is watching (stops automatically 10 s after the last viewer disconnects).
-3. **Native fMP4 HLS (`/hls/camN/index.m3u8`):** fallback for Safari/iOS browsers without MSE.
+## Browser playback paths
 
-## Recordings
+The cameras stream `1280×720` H.265 (HEVC) at 30 fps. The HUD automatically selects:
+1. **WebSocket H.265 MSE (`/ws/camN`):** Zero transcoding, lowest CPU and latency on devices with hardware HEVC decoding.
+2. **WebSocket H.264 MSE (`/ws/camN_h264`):** On-demand `ffmpeg` transcode started only while a non-HEVC browser is connected (stops automatically 10 s after disconnect).
+3. **Native fMP4 HLS (`/hls/camN/index.m3u8`):** Fallback for browsers without MSE.
 
-- **Where:** `/var/lib/pwifi/recordings/camN/` as crash-safe fragmented MP4 files, rotated every 10 minutes (`--record-segment-secs`).
-- **Retention & disk protection:** recordings are kept for 24 hours by default (`--retain-hours <hours>`, `0` disables recording), and the oldest recordings across all cameras are automatically pruned whenever disk usage reaches **80%**. You can also delete individual clips or clear recordings from the **Recordings** dialog in the web HUD.
-- **USB SSD:** mount it at `/var/lib/pwifi/recordings`.
+---
+
+## Recordings & storage
+
+- **Location:** `/var/lib/pwifi/recordings/camN/` as crash-safe 10-minute fragmented MP4 files (`--segment-secs 600`).
+- **Automatic cleanup:** Kept for 24 hours by default (`--retain-hours 24`, or `0` to disable recording), and oldest files across all cameras are automatically deleted whenever disk usage reaches **80%**.
+- **USB SSD:** Mount it at `/var/lib/pwifi/recordings` for longer retention.
+
+---
 
 ## Multiple cameras
 
-- **Passive mode (with vendor monitor):** fully supported. Each camera has its own pair ID, gets a persistent name (`cam1`, `cam2`, ...) in `/var/lib/pwifi/cameras.json`, and gets its own reassembler, recorder, live stream, RTSP path, and HUD tile (Single / PiP / Grid).
-- **Monitor emulation mode (without vendor monitor):** fully supported. Auto-learn each camera once from the vendor monitor into `/var/lib/pwifi/learned.json`, then toggle **Run without vendor screen** ON for every camera you want to run in Settings (or pass repeatable `--emulate <addr1>,<pair_id>,<slot>` flags in `/etc/default/pwifi`). `pwifi` polls all enabled camera slots round-robin on the single WiFi adapter with independent per-camera link state, ACK bitmaps, and ISP sensor controls.
+- **Passive mode:** Every camera is discovered automatically by its 4-byte pair ID, assigned a persistent name (`cam1`, `cam2`, …) in `/var/lib/pwifi/cameras.json`, and given its own reassembler, recorder, live stream, RTSP path, and HUD tile.
+- **Monitor emulation mode:** Auto-learn each camera once from the vendor monitor, then enable **Run without vendor screen** for every camera in Settings (or pass repeatable `--emulate <addr1>,<pair_id>,<slot>` flags in `/etc/default/pwifi`). `pwifi` polls all enabled cameras round-robin on the single USB adapter.
+
+---
 
 ## Troubleshooting
 
-- **Page says "No cameras yet":**
-  - Check camera power and that the USB adapter is plugged in.
-  - Run `journalctl -u pwifi -n 50` to confirm the interface tuned to channel 14 (`2484 MHz`).
-- **Picture glitches briefly:** RF packet loss; recovers cleanly at the next key frame (~15–18 s). Improve dongle placement or antenna.
-- **"Under-voltage" in `dmesg`, or `vcgencmd get_throttled` not `0x0`:** use a stronger 5 V supply.
+- **HUD shows `"Waiting for camera"`:**
+  - Verify the camera has power and the USB dongle is plugged in.
+  - Run `journalctl -u pwifi -n 50` to check that the adapter tuned to channel 14 (`2484 MHz`).
+  - If running passively, ensure the vendor monitor is powered on; if emulating, ensure the vendor monitor is powered **off**.
+- **Brief picture glitches (passive mode):** RF packet loss recovers at the next keyframe (~15–18 s). Improve dongle placement or enable monitor emulation on an MT7601U so missed packets are retransmitted.
+- **Undervoltage warnings (`dmesg` or `vcgencmd get_throttled` ≠ `0x0`):** Upgrade the 5 V power supply or cable.
