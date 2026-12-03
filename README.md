@@ -80,7 +80,7 @@ By default `pwifi` listens passively while the vendor monitor stays powered on. 
 |---|---|
 | `pwifi run [OPTIONS]` | Run the MT7601U receiver, optional monitor emulator, recorder, web server (`:80`), and RTSP server (`:8554`). |
 | `pwifi listen [--seconds 10]` | Passively scan channel 14 and print heard cameras (`addr1`, `pair` ID, RSSI). |
-| `pwifi extract <in.pcap> [out] [--mp4]` | Extract H.265 video (raw Annex-B or fragmented MP4) from a radiotap capture and print packet/loss statistics. |
+| `pwifi extract <in.pcap> [out] [--mp4] [--list] [--camera <pair>]` | Extract H.265 video (raw Annex-B or fragmented MP4) per camera from a radiotap capture and print packet/loss statistics. |
 
 Run `pwifi <subcommand> --help` for all options (`--port`, `--rtsp-port`, `--data-dir`, `--retain-hours`, `--iface`, `--emulate`, etc.).
 

@@ -17,13 +17,13 @@ use fmp4::{
 use radio::{
     discover_mt7601u, open_raw_socket, run_radio_loop, setup_monitor_ch14, AppState, RadioConfig,
 };
-use radiotap::{parse_radiotap, read_pcap_records};
-use reasm::Reassembler;
+use radiotap::{parse_radiotap, read_pcap_records, PcapRecord};
+use reasm::{CompletedFrame, Reassembler};
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,7 +90,7 @@ enum Command {
     Extract {
         /// Input radiotap pcap file (or `-` for stdin).
         pcap: String,
-        /// Output file path (omit to only print stats; `-` for stdout).
+        /// Output file or directory path (omit to only print stats; `-` for stdout).
         out: Option<String>,
         /// Missing-unit hold timeout in seconds.
         #[arg(long, default_value_t = 0.25)]
@@ -98,6 +98,12 @@ enum Command {
         /// Write fragmented MP4 (`hvc1`) instead of raw Annex-B H.265.
         #[arg(long)]
         mp4: bool,
+        /// List cameras found in the capture with per-camera stats and exit.
+        #[arg(long)]
+        list: bool,
+        /// Extract only the camera matching this hex pair ID (or unique prefix).
+        #[arg(long)]
+        camera: Option<String>,
     },
     /// Passively listen on MT7601U ch14 and report heard cameras and vendor monitors.
     Listen {
@@ -153,7 +159,9 @@ async fn main() {
             out,
             hold,
             mp4,
-        } => cmd_extract(&pcap, out.as_deref(), hold, mp4),
+            list,
+            camera,
+        } => cmd_extract(&pcap, out.as_deref(), hold, mp4, list, camera.as_deref()),
         Command::Listen { iface, seconds } => cmd_listen(iface.as_deref(), seconds),
     };
 
@@ -268,74 +276,250 @@ async fn shutdown_signal() {
     }
 }
 
-fn cmd_extract(pcap: &str, out_path: Option<&str>, hold: f64, as_mp4: bool) -> Result<(), String> {
-    let recs = read_pcap_records(pcap).map_err(|e| format!("read pcap: {}", e))?;
-    let mut reasm = Reassembler::new(hold);
-    let mut frames = Vec::new();
-    let mut vid_pkts = 0u64;
+struct CameraExtract {
+    pair_id: String,
+    vid_pkts: u64,
+    reasm: Reassembler,
+    frames: Vec<CompletedFrame>,
+}
 
-    for r in &recs {
-        if reasm.add_packet(r.ts, &r.frame, &mut frames) > 0 {
-            vid_pkts += 1;
+fn extract_by_camera(recs: &[PcapRecord], hold: f64) -> Vec<CameraExtract> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut cams: Vec<CameraExtract> = Vec::new();
+
+    for r in recs {
+        if proto::VideoPacket::parse(&r.frame).is_none() {
+            continue;
+        }
+        let pair_id = proto::pair_id_hex(&r.frame);
+        let idx = match index.get(&pair_id) {
+            Some(&i) => i,
+            None => {
+                let i = cams.len();
+                index.insert(pair_id.clone(), i);
+                cams.push(CameraExtract {
+                    pair_id,
+                    vid_pkts: 0,
+                    reasm: Reassembler::new(hold),
+                    frames: Vec::new(),
+                });
+                i
+            }
+        };
+        let cam = &mut cams[idx];
+        if cam.reasm.add_packet(r.ts, &r.frame, &mut cam.frames) > 0 {
+            cam.vid_pkts += 1;
         }
     }
-    reasm.close(&mut frames);
+    for cam in &mut cams {
+        cam.reasm.close(&mut cam.frames);
+    }
+    cams
+}
+
+fn select_cameras<'a>(
+    cams: &'a [CameraExtract],
+    filter: Option<&str>,
+) -> Result<Vec<&'a CameraExtract>, String> {
+    let Some(raw) = filter else {
+        return Ok(cams.iter().collect());
+    };
+    let needle: String = raw
+        .chars()
+        .filter(|c| *c != ':' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if needle.is_empty() {
+        return Err("empty --camera filter".into());
+    }
+    let matches: Vec<&CameraExtract> = cams
+        .iter()
+        .filter(|c| c.pair_id.starts_with(&needle))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches),
+        0 => {
+            let avail: Vec<&str> = cams.iter().map(|c| c.pair_id.as_str()).collect();
+            Err(format!(
+                "no camera matching '{}' (available: {})",
+                raw,
+                if avail.is_empty() {
+                    "none".into()
+                } else {
+                    avail.join(", ")
+                }
+            ))
+        }
+        _ => {
+            let amb: Vec<&str> = matches.iter().map(|c| c.pair_id.as_str()).collect();
+            Err(format!(
+                "ambiguous --camera prefix '{}' matches: {}",
+                raw,
+                amb.join(", ")
+            ))
+        }
+    }
+}
+
+fn output_path_for_camera(out: &Path, pair_id: &str, idx: usize, as_mp4: bool) -> PathBuf {
+    if out.is_dir() {
+        let ext = if as_mp4 { "mp4" } else { "h265" };
+        return out.join(format!("{}.{}", pair_id, ext));
+    }
+    if idx == 0 {
+        return out.to_path_buf();
+    }
+    let parent = out.parent().unwrap_or_else(|| Path::new(""));
+    let stem = out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    match out.extension().and_then(|e| e.to_str()) {
+        Some(ext) => parent.join(format!("{}-{}.{}", stem, pair_id, ext)),
+        None => parent.join(format!("{}-{}", stem, pair_id)),
+    }
+}
+
+fn write_extracted_frames<W: Write>(
+    writer: &mut W,
+    frames: &[CompletedFrame],
+    as_mp4: bool,
+) -> Result<(), String> {
+    if as_mp4 {
+        let mut init_written = false;
+        let mut seq = 1u32;
+        let mut last_pts_90k: Option<u64> = None;
+        for f in frames {
+            if !init_written {
+                if !f.is_idr {
+                    continue;
+                }
+                let (init, _) = build_init_segment(
+                    strip_start_code(&f.vps),
+                    strip_start_code(&f.sps),
+                    strip_start_code(&f.pps),
+                );
+                writer
+                    .write_all(&init)
+                    .map_err(|e| format!("write init: {}", e))?;
+                init_written = true;
+            }
+            let pts = us_to_90k(f.pts_us);
+            let dur = frame_duration_90k(last_pts_90k, pts);
+            last_pts_90k = Some(pts);
+            let frag = build_frame_fragment(seq, pts, dur, f.is_idr, &f.nalus);
+            seq += 1;
+            writer
+                .write_all(&frag)
+                .map_err(|e| format!("write frag: {}", e))?;
+        }
+    } else {
+        for f in frames {
+            if f.is_idr {
+                writer.write_all(&f.vps).map_err(|e| e.to_string())?;
+                writer.write_all(&f.sps).map_err(|e| e.to_string())?;
+                writer.write_all(&f.pps).map_err(|e| e.to_string())?;
+            }
+            writer.write_all(&f.annexb).map_err(|e| e.to_string())?;
+        }
+    }
+    writer.flush().map_err(|e| e.to_string())
+}
+
+fn cmd_extract(
+    pcap: &str,
+    out_path: Option<&str>,
+    hold: f64,
+    as_mp4: bool,
+    list: bool,
+    camera: Option<&str>,
+) -> Result<(), String> {
+    let recs = read_pcap_records(pcap).map_err(|e| format!("read pcap: {}", e))?;
+    let cams = extract_by_camera(&recs, hold);
+
+    if list {
+        if cams.is_empty() {
+            println!("No camera video streams found.");
+            return Ok(());
+        }
+        println!(
+            "{:<10} {:>8} {:>7} {:>8} {:>4} {:>10} {:>8} {:>8}",
+            "PAIR", "VID_PKTS", "FRAMES", "WRITTEN", "IDR", "INCOMPLETE", "LOST", "RETRANS"
+        );
+        for c in &cams {
+            let st = &c.reasm.stats;
+            println!(
+                "{:<10} {:>8} {:>7} {:>8} {:>4} {:>10} {:>8} {:>8}",
+                c.pair_id,
+                c.vid_pkts,
+                st.frames,
+                st.written,
+                st.idr,
+                st.broken,
+                st.skipped_units,
+                st.retrans
+            );
+        }
+        return Ok(());
+    }
+
+    if cams.is_empty() {
+        return Err("no camera video packets found in capture".into());
+    }
+
+    let selected = select_cameras(&cams, camera)?;
 
     if let Some(path) = out_path {
-        let mut writer: Box<dyn Write> = if path == "-" {
-            Box::new(BufWriter::new(io::stdout()))
-        } else {
-            Box::new(BufWriter::new(
-                File::create(path).map_err(|e| format!("create '{}': {}", path, e))?,
-            ))
-        };
-
-        if as_mp4 {
-            let mut init_written = false;
-            let mut seq = 1u32;
-            let mut last_pts_90k: Option<u64> = None;
-            for f in &frames {
-                if !init_written {
-                    if !f.is_idr {
-                        continue;
-                    }
-                    let (init, _) = build_init_segment(
-                        strip_start_code(&f.vps),
-                        strip_start_code(&f.sps),
-                        strip_start_code(&f.pps),
-                    );
-                    writer
-                        .write_all(&init)
-                        .map_err(|e| format!("write init: {}", e))?;
-                    init_written = true;
-                }
-                let pts = us_to_90k(f.pts_us);
-                let dur = frame_duration_90k(last_pts_90k, pts);
-                last_pts_90k = Some(pts);
-                let frag = build_frame_fragment(seq, pts, dur, f.is_idr, &f.nalus);
-                seq += 1;
-                writer
-                    .write_all(&frag)
-                    .map_err(|e| format!("write frag: {}", e))?;
+        if path == "-" {
+            let first = selected[0];
+            if selected.len() > 1 {
+                let others: Vec<&str> = selected[1..].iter().map(|c| c.pair_id.as_str()).collect();
+                eprintln!(
+                    "pwifi: stdout carries one stream; extracting {} and skipping {} (use --camera <pair_id> to choose)",
+                    first.pair_id,
+                    others.join(", ")
+                );
             }
+            let mut writer = BufWriter::new(io::stdout());
+            write_extracted_frames(&mut writer, &first.frames, as_mp4)?;
         } else {
-            for f in &frames {
-                if f.is_idr {
-                    writer.write_all(&f.vps).map_err(|e| e.to_string())?;
-                    writer.write_all(&f.sps).map_err(|e| e.to_string())?;
-                    writer.write_all(&f.pps).map_err(|e| e.to_string())?;
+            let out_p = Path::new(path);
+            for (idx, cam) in selected.iter().enumerate() {
+                let target = output_path_for_camera(out_p, &cam.pair_id, idx, as_mp4);
+                let mut writer = BufWriter::new(
+                    File::create(&target)
+                        .map_err(|e| format!("create '{}': {}", target.display(), e))?,
+                );
+                write_extracted_frames(&mut writer, &cam.frames, as_mp4)?;
+                if selected.len() > 1 || out_p.is_dir() {
+                    eprintln!("pwifi: wrote {} -> {}", cam.pair_id, target.display());
                 }
-                writer.write_all(&f.annexb).map_err(|e| e.to_string())?;
             }
         }
-        writer.flush().map_err(|e| e.to_string())?;
     }
 
-    let st = &reasm.stats;
-    eprintln!(
-        "{} video packets -> {} frames ({} written, {} IDR, {} incomplete, {} units lost, {} retrans)",
-        vid_pkts, st.frames, st.written, st.idr, st.broken, st.skipped_units, st.retrans
-    );
+    let multi = selected.len() > 1;
+    for cam in &selected {
+        let st = &cam.reasm.stats;
+        if multi {
+            eprintln!(
+                "[{}] {} video packets -> {} frames ({} written, {} IDR, {} incomplete, {} units lost, {} retrans)",
+                cam.pair_id,
+                cam.vid_pkts,
+                st.frames,
+                st.written,
+                st.idr,
+                st.broken,
+                st.skipped_units,
+                st.retrans
+            );
+        } else {
+            eprintln!(
+                "{} video packets -> {} frames ({} written, {} IDR, {} incomplete, {} units lost, {} retrans)",
+                cam.vid_pkts, st.frames, st.written, st.idr, st.broken, st.skipped_units, st.retrans
+            );
+        }
+    }
     Ok(())
 }
 
@@ -463,4 +647,88 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_video_unit_pkt(pair: [u8; 4], unit: u16, kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame =
+            vec![0u8; proto::DOT11_HDR_LEN + proto::TRANSPORT_HDR_LEN + proto::UNIT_LEN];
+        frame[0] = proto::FC_DATA;
+        frame[proto::PAIR_ID].copy_from_slice(&pair);
+        frame[proto::ADDR3].copy_from_slice(proto::CAMERA_TAG);
+        let b = proto::DOT11_HDR_LEN;
+        frame[b..b + 2].copy_from_slice(&unit.to_le_bytes());
+        frame[b + 2..b + 4].copy_from_slice(b"ir");
+        frame[b + 8..b + 10].copy_from_slice(&proto::KIND_VIDEO);
+
+        let u = b + proto::TRANSPORT_HDR_LEN;
+        let blk_len = (16 + payload.len()) as u16;
+        frame[u..u + 4].copy_from_slice(proto::TAG_DATA);
+        frame[u + 4..u + 6].copy_from_slice(&blk_len.to_le_bytes());
+        let fh = u + 16;
+        frame[fh..fh + 3].copy_from_slice(&proto::FRAME_MAGIC);
+        frame[fh + 3] = kind;
+        let sz = payload.len() as u32;
+        frame[fh + 5] = (sz & 0xff) as u8;
+        frame[fh + 6] = ((sz >> 8) & 0xff) as u8;
+        frame[fh + 7] = ((sz >> 16) & 0xff) as u8;
+        frame[fh + 16..fh + 16 + payload.len()].copy_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn extracts_two_interleaved_cameras_independently() {
+        let cam_a = [0x11, 0x22, 0x33, 0x44];
+        let cam_b = [0x11, 0x22, 0xaa, 0xbb];
+        let vps = [0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01];
+        let sps = [0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01];
+        let pps = [0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73];
+        let idr_a = [0, 0, 0, 1, 0x26, 0x01, 0xaa, 0xaa];
+        let idr_b = [0, 0, 0, 1, 0x26, 0x01, 0xbb, 0xbb];
+
+        // Interleave both cameras starting from different unit counters (0 vs 500).
+        let recs = vec![
+            PcapRecord { ts: 1.00, frame: make_video_unit_pkt(cam_a, 0, 0x33, &vps) },
+            PcapRecord { ts: 1.01, frame: make_video_unit_pkt(cam_b, 500, 0x33, &vps) },
+            PcapRecord { ts: 1.02, frame: make_video_unit_pkt(cam_a, 1, 0x33, &sps) },
+            PcapRecord { ts: 1.03, frame: make_video_unit_pkt(cam_b, 501, 0x33, &sps) },
+            PcapRecord { ts: 1.04, frame: make_video_unit_pkt(cam_a, 2, 0x33, &pps) },
+            PcapRecord { ts: 1.05, frame: make_video_unit_pkt(cam_b, 502, 0x33, &pps) },
+            PcapRecord { ts: 1.06, frame: make_video_unit_pkt(cam_a, 3, proto::FRAME_KIND_KEY, &idr_a) },
+            PcapRecord { ts: 1.07, frame: make_video_unit_pkt(cam_b, 503, proto::FRAME_KIND_KEY, &idr_b) },
+        ];
+
+        let cams = extract_by_camera(&recs, 0.25);
+        assert_eq!(cams.len(), 2);
+        assert_eq!(cams[0].pair_id, "11223344");
+        assert_eq!(cams[0].frames.len(), 1);
+        assert_eq!(cams[0].frames[0].annexb, idr_a);
+        assert_eq!(cams[0].reasm.stats.skipped_units, 0);
+
+        assert_eq!(cams[1].pair_id, "1122aabb");
+        assert_eq!(cams[1].frames.len(), 1);
+        assert_eq!(cams[1].frames[0].annexb, idr_b);
+        assert_eq!(cams[1].reasm.stats.skipped_units, 0);
+
+        // Prefix selection: unique match, ambiguous prefix, missing prefix.
+        assert_eq!(select_cameras(&cams, Some("1122aa")).unwrap()[0].pair_id, "1122aabb");
+        assert!(matches!(select_cameras(&cams, Some("1122")), Err(e) if e.contains("ambiguous")));
+        assert!(matches!(select_cameras(&cams, Some("dead")), Err(e) if e.contains("no camera")));
+    }
+
+    #[test]
+    fn output_paths_for_multi_camera() {
+        let base = Path::new("/tmp/video.h265");
+        assert_eq!(
+            output_path_for_camera(base, "11223344", 0, false),
+            PathBuf::from("/tmp/video.h265")
+        );
+        assert_eq!(
+            output_path_for_camera(base, "55667788", 1, false),
+            PathBuf::from("/tmp/video-55667788.h265")
+        );
+    }
 }

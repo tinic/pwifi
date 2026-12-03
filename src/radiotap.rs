@@ -29,8 +29,11 @@ pub const TX_FLAG_NOACK: u16 = 0x0008;
 const FCS_LEN: usize = 4;
 
 // pcap file format.
-const PCAP_MAGIC_US: u32 = 0xa1b2_c3d4;
-const PCAP_MAGIC_NS: u32 = 0xa1b2_3c4d;
+const PCAP_MAGIC_LE_US: u32 = 0xa1b2_c3d4;
+const PCAP_MAGIC_LE_NS: u32 = 0xa1b2_3c4d;
+const PCAP_MAGIC_BE_US: u32 = 0xd4c3_b2a1;
+const PCAP_MAGIC_BE_NS: u32 = 0x4d3c_b2a1;
+const PCAPNG_MAGIC: u32 = 0x0a0d_0d0a;
 const PCAP_GLOBAL_HDR_LEN: usize = 24;
 const PCAP_RECORD_HDR_LEN: usize = 16;
 const LINKTYPE_IEEE802_11_RADIOTAP: u32 = 127;
@@ -187,26 +190,48 @@ pub struct PcapRecord {
     pub frame: Vec<u8>,
 }
 
-/// Read all valid radiotap 802.11 records from a little-endian pcap file or stdin (`-`).
+/// Read all valid radiotap 802.11 records from a pcap file (little- or big-endian,
+/// microsecond or nanosecond) or stdin (`-`).
 pub fn read_pcap_records(path: &str) -> io::Result<Vec<PcapRecord>> {
     let mut reader: Box<dyn Read> = if path == "-" {
         Box::new(BufReader::new(io::stdin()))
     } else {
         Box::new(BufReader::new(File::open(Path::new(path))?))
     };
+    read_pcap_records_from(&mut reader)
+}
+
+/// Read all valid radiotap 802.11 records from any byte stream.
+pub fn read_pcap_records_from<R: Read>(reader: &mut R) -> io::Result<Vec<PcapRecord>> {
     let mut gh = [0u8; PCAP_GLOBAL_HDR_LEN];
     reader.read_exact(&mut gh)?;
-    let nano = match get_u32(&gh, 0) {
-        PCAP_MAGIC_US => false,
-        PCAP_MAGIC_NS => true,
+    let (big_endian, nano) = match get_u32(&gh, 0) {
+        PCAP_MAGIC_LE_US => (false, false),
+        PCAP_MAGIC_LE_NS => (false, true),
+        PCAP_MAGIC_BE_US => (true, false),
+        PCAP_MAGIC_BE_NS => (true, true),
+        PCAPNG_MAGIC => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pcapng is not supported; convert to classic pcap first (e.g. editcap -F pcap)",
+            ))
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "not a little-endian pcap file (pcapng is not supported)",
+                "not a pcap file",
             ))
         }
     };
-    if get_u32(&gh, 20) != LINKTYPE_IEEE802_11_RADIOTAP {
+    let read_u32 = |buf: &[u8], off: usize| -> u32 {
+        let bytes = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+        if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    };
+    if read_u32(&gh, 20) != LINKTYPE_IEEE802_11_RADIOTAP {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "capture is not radiotap (linktype 127)",
@@ -222,13 +247,13 @@ pub fn read_pcap_records(path: &str) -> io::Result<Vec<PcapRecord>> {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e),
         }
-        let ts = get_u32(&rh, 0) as f64;
-        let tu = get_u32(&rh, 4) as f64;
-        let incl = get_u32(&rh, 8) as usize;
+        let ts = read_u32(&rh, 0) as f64;
+        let tu = read_u32(&rh, 4) as f64;
+        let incl = read_u32(&rh, 8) as usize;
         if incl > PCAP_MAX_RECORD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "oversized pcap record",
+                format!("corrupt or oversized pcap record ({} bytes)", incl),
             ));
         }
         pkt.resize(incl, 0);
@@ -245,4 +270,54 @@ pub fn read_pcap_records(path: &str) -> io::Result<Vec<PcapRecord>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn make_pcap(big_endian: bool, nano: bool, pkt: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let w32 = |v: u32, buf: &mut Vec<u8>| {
+            if big_endian {
+                buf.extend_from_slice(&v.to_be_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        // Magic is written as native 0xa1b2c3d4 / 0xa1b23c4d in the file's endianness.
+        w32(if nano { PCAP_MAGIC_LE_NS } else { PCAP_MAGIC_LE_US }, &mut out);
+        out.extend_from_slice(&[0u8; 16]); // version, tz, sigfigs, snaplen
+        w32(LINKTYPE_IEEE802_11_RADIOTAP, &mut out);
+        w32(100, &mut out);
+        w32(if nano { 500_000_000 } else { 500_000 }, &mut out);
+        w32(pkt.len() as u32, &mut out);
+        w32(pkt.len() as u32, &mut out);
+        out.extend_from_slice(pkt);
+        out
+    }
+
+    #[test]
+    fn reads_le_and_be_pcaps_and_rejects_pcapng() {
+        // Minimal 8-byte radiotap header + 24-byte 802.11 frame.
+        let mut pkt = vec![0u8; 8 + 24];
+        pkt[2] = 8;
+        pkt[8] = 0x08;
+        for be in [false, true] {
+            for nano in [false, true] {
+                let raw = make_pcap(be, nano, &pkt);
+                let recs = read_pcap_records_from(&mut Cursor::new(raw)).unwrap();
+                assert_eq!(recs.len(), 1);
+                assert!((recs[0].ts - 100.5).abs() < 1e-6);
+                assert_eq!(recs[0].frame.len(), 24);
+            }
+        }
+        let mut ng = vec![0u8; 24];
+        ng[0..4].copy_from_slice(&PCAPNG_MAGIC.to_le_bytes());
+        let err = read_pcap_records_from(&mut Cursor::new(ng))
+            .err()
+            .expect("pcapng should fail");
+        assert!(err.to_string().contains("pcapng"));
+    }
 }
