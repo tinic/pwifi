@@ -224,9 +224,9 @@ The camera firmware reads this 32-bit field once a second and applies it live to
 | 0–3 | brightness, 0–9 (5 = default) | confirmed: `5` in both captures |
 | 4–7 | contrast, 0–9 (5 = default) | confirmed: `5` in both captures |
 | 8–11 | saturation, 0–9 (5 = default) | confirmed: `5` in both captures |
-| 12 | mirror / horizontal flip | tentative |
-| 13 | flip / vertical flip | tentative |
-| 14 | 50 Hz anti-flicker enable | tentative |
+| 12 | mirror / horizontal flip (`mars_SetMirrorAndflip`) | confirmed (`1` default on vendor monitor) |
+| 13 | flip / vertical flip (`mars_SetMirrorAndflip`) | confirmed |
+| 14 | sensor frame rate / anti-flicker (`FUN_a00bd6ec`): `1` = 60 Hz (30 fps), `0` = 50 Hz (25 fps) | confirmed live |
 | 15 | unknown flag | tentative |
 | 24–31 | a further control group (hue/EV-style), split into two nibbles | tentative |
 

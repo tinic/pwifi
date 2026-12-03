@@ -212,9 +212,9 @@ class Player {
           if (e.name === 'QuotaExceededError' && this.video.buffered.length > 0) {
             queue.unshift(chunk);
             const start = this.video.buffered.start(0);
-            const end = this.video.buffered.end(this.video.buffered.length - 1);
-            if (end - start > 2) {
-              try { sb.remove(start, end - 1); } catch (_) { /* ignore */ }
+            const safeCut = Math.max(start, this.video.currentTime - 22);
+            if (safeCut > start + 1) {
+              try { sb.remove(start, safeCut); } catch (_) { /* ignore */ }
             }
           } else {
             this.failSource('decode error');
@@ -222,11 +222,14 @@ class Player {
         }
         return;
       }
+      // Keep >2 full GOPs (~18 s each) before pruning, and only evict well behind
+      // currentTime so MSE's coded-frame-removal algorithm never wipes the active GOP.
       if (this.video.buffered.length > 0) {
         const start = this.video.buffered.start(0);
         const end = this.video.buffered.end(this.video.buffered.length - 1);
-        if (end - start > 16) {
-          try { sb.remove(start, end - 5); } catch (_) { /* ignore */ }
+        const safeCut = this.video.currentTime - 25;
+        if (end - start > 50 && safeCut > start + 5) {
+          try { sb.remove(start, safeCut); } catch (_) { /* ignore */ }
         }
       }
     };
@@ -254,8 +257,13 @@ class Player {
           const bStart = this.video.buffered.start(0);
           const bEnd = this.video.buffered.end(this.video.buffered.length - 1);
           const lag = bEnd - this.video.currentTime;
-          if (!this.gotFrame || this.video.currentTime < bStart || lag > 0.9) {
-            this.video.currentTime = Math.max(bStart, bEnd - 0.1);
+          if (!this.gotFrame || this.video.currentTime < bStart || lag > 2.0) {
+            this.video.currentTime = Math.max(bStart, bEnd - 0.15);
+            this.video.playbackRate = 1.0;
+          } else if (lag > 0.45) {
+            this.video.playbackRate = 1.06;
+          } else if (lag < 0.2 && this.video.playbackRate !== 1.0) {
+            this.video.playbackRate = 1.0;
           }
           if (this.video.paused) this.video.play().catch(() => {});
         }
@@ -694,7 +702,7 @@ function buildSettingsBody() {
         ispSliderRow(n, st, 'cam_brightness', 'Brightness'),
         ispSliderRow(n, st, 'cam_contrast', 'Contrast'),
         ispSliderRow(n, st, 'cam_saturation', 'Saturation'),
-        h('label', { class: 'set-row' }, '50 Hz anti-flicker', h('input', {
+        h('label', { class: 'set-row' }, '50 Hz anti-flicker (25 fps)', h('input', {
           type: 'checkbox',
           class: 'switch',
           checked: !!st.flicker_50hz,

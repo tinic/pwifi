@@ -325,7 +325,8 @@ pub const POLL_LINK_UP: u8 = 3;
 pub const IMAGE_LEVEL_MAX: u8 = 9;
 pub const IMAGE_LEVEL_DEFAULT: u8 = 5;
 const IMAGE_LINKED_BIT: u16 = 1 << 12;
-const IMAGE_FLICKER_50HZ_BIT: u16 = 1 << 14;
+/// Bit 14 in poll +16: `1` = 60 Hz (30 fps), `0` = 50 Hz (25 fps) per FUN_a00bd6ec.
+const IMAGE_60HZ_BIT: u16 = 1 << 14;
 const DISCOVERY_ADDR1: [u8; 6] = [0x01, 0, 0, 0, 0, 0];
 
 /// Camera identity extracted from a linked monitor poll (`MR6612`).
@@ -407,7 +408,7 @@ impl ImageSettings {
             brightness: (w & 0x0f) as u8,
             contrast: ((w >> 4) & 0x0f) as u8,
             saturation: ((w >> 8) & 0x0f) as u8,
-            flicker_50hz: (w & IMAGE_FLICKER_50HZ_BIT) != 0,
+            flicker_50hz: (w & IMAGE_60HZ_BIT) == 0,
         };
         (s.brightness <= IMAGE_LEVEL_MAX
             && s.contrast <= IMAGE_LEVEL_MAX
@@ -415,14 +416,15 @@ impl ImageSettings {
             .then_some(s)
     }
 
-    /// Encode into the linked poll body `+16` u16 word (preserving bit 12 linked flag).
+    /// Encode into the linked poll body `+16` u16 word (bit 12 = mirror default on,
+    /// bit 14 = 1 for 60 Hz / 30 fps, 0 for 50 Hz / 25 fps).
     pub fn encode_linked(&self) -> u16 {
         let b = self.brightness.min(IMAGE_LEVEL_MAX) as u16;
         let c = self.contrast.min(IMAGE_LEVEL_MAX) as u16;
         let s = self.saturation.min(IMAGE_LEVEL_MAX) as u16;
         let mut w = b | (c << 4) | (s << 8) | IMAGE_LINKED_BIT;
-        if self.flicker_50hz {
-            w |= IMAGE_FLICKER_50HZ_BIT;
+        if !self.flicker_50hz {
+            w |= IMAGE_60HZ_BIT;
         }
         w
     }
@@ -528,9 +530,10 @@ mod tests {
         assert!(MonitorIdentity::from_poll(&f).is_none()); // not linked
         f[DOT11_HDR_LEN + POLL_LINK_STATE] = POLL_LINK_UP;
         let s = ImageSettings::from_poll(&f).unwrap();
-        assert_eq!((s.brightness, s.contrast, s.saturation, s.flicker_50hz), (7, 3, 8, true));
+        assert_eq!((s.brightness, s.contrast, s.saturation, s.flicker_50hz), (7, 3, 8, false));
         assert_eq!(s.encode_linked(), 0x5837);
-        assert_eq!(ImageSettings::default().encode_linked(), 0x1555);
+        assert_eq!(ImageSettings::default().encode_linked(), 0x5555);
+        assert_eq!(ImageSettings { flicker_50hz: true, ..Default::default() }.encode_linked(), 0x1555);
         let id = MonitorIdentity::from_poll(&f).unwrap();
         assert_eq!(id.slot, 2);
         assert_eq!(id.pair_id_hex(), "aabbccdd");
