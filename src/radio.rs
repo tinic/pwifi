@@ -22,7 +22,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 
-const TARGET_DRIVER: &str = "mt7601u";
+/// Built-in Raspberry Pi WiFi driver (used for the AP/LAN — never hijack it by default).
+const BUILTIN_PI_DRIVER: &str = "brcmfmac";
+/// Preferred driver when multiple USB WiFi adapters are plugged in.
+const PREFERRED_DRIVER: &str = "mt7601u";
+/// Channel 14 center frequency (MHz).
 const CH14_FREQ_MHZ: &str = "2484";
 
 // Live view
@@ -732,25 +736,69 @@ fn prune_old_recordings(dir: &Path, retain_hours: f64) {
     }
 }
 
-/// Discover the MT7601U wireless interface via `/sys/class/net/*/device/driver`.
-pub fn discover_mt7601u() -> Option<String> {
+fn iface_driver_name(iface: &str) -> Option<String> {
+    let drv = PathBuf::from("/sys/class/net")
+        .join(iface)
+        .join("device/driver");
+    fs::read_link(&drv)
+        .ok()?
+        .file_name()?
+        .to_str()
+        .map(|s| s.to_string())
+}
+
+fn is_wireless_iface(iface: &str) -> bool {
+    let base = PathBuf::from("/sys/class/net").join(iface);
+    base.join("wireless").exists() || base.join("phy80211").exists()
+}
+
+fn is_usb_iface(iface: &str) -> bool {
+    let dev = PathBuf::from("/sys/class/net").join(iface).join("device");
+    if let Ok(sub) = fs::read_link(dev.join("subsystem")) {
+        if sub.file_name().and_then(|s| s.to_str()) == Some("usb") {
+            return true;
+        }
+    }
+    fs::canonicalize(&dev)
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.contains("/usb")))
+        .unwrap_or(false)
+}
+
+/// Discover a single wireless interface suitable for channel-14 monitor mode.
+/// Skips built-in Raspberry Pi WiFi (`brcmfmac`) so the AP/LAN stays up, prefers
+/// `mt7601u` if multiple USB adapters are plugged in, and otherwise picks the
+/// first USB (or non-Pi) wireless interface found. Use `--iface` to override.
+pub fn discover_wifi_iface() -> Option<String> {
     let mut names: Vec<String> = fs::read_dir("/sys/class/net")
         .ok()?
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     names.sort();
+
+    let mut best: Option<(u8, String)> = None;
     for name in names {
-        let drv = PathBuf::from("/sys/class/net")
-            .join(&name)
-            .join("device/driver");
-        if let Ok(target) = fs::read_link(&drv) {
-            if target.file_name().and_then(|s| s.to_str()) == Some(TARGET_DRIVER) {
-                return Some(name);
-            }
+        if !is_wireless_iface(&name) {
+            continue;
+        }
+        let drv = iface_driver_name(&name);
+        if drv.as_deref() == Some(BUILTIN_PI_DRIVER) {
+            continue;
+        }
+        let usb = is_usb_iface(&name);
+        let rank = if usb && drv.as_deref() == Some(PREFERRED_DRIVER) {
+            0
+        } else if usb {
+            1
+        } else {
+            2
+        };
+        if best.as_ref().map_or(true, |(r, _)| rank < *r) {
+            best = Some((rank, name));
         }
     }
-    None
+    best.map(|(_, name)| name)
 }
 
 /// Run `iw` or `ip`. The explicit PATH (which Command also uses to find the
@@ -770,7 +818,7 @@ fn run_net_tool(bin: &str, args: &[&str]) -> io::Result<()> {
     }
 }
 
-/// Put the MT7601U interface into monitor mode on channel 14 (2484 MHz).
+/// Put the wireless interface into monitor mode on channel 14 (2484 MHz).
 pub fn setup_monitor_ch14(iface: &str) -> io::Result<()> {
     let _ = run_net_tool("iw", &["reg", "set", "JP"]);
     run_net_tool("ip", &["link", "set", iface, "down"])?;
@@ -861,7 +909,7 @@ pub struct RadioConfig {
     pub emulate: Option<(Templates, EmulatorConfig)>,
 }
 
-/// Main dedicated OS thread for MT7601U capture, monitor emulation, and reassembly.
+/// Main dedicated OS thread for single-adapter WiFi capture, monitor emulation, and reassembly.
 pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
     let mut reasms: HashMap<String, Reassembler> = HashMap::new();
     let mut emulator = cfg
@@ -876,13 +924,13 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
     while !state.shutdown.load(Ordering::Relaxed) {
         let iface = match &cfg.iface {
             Some(i) => i.clone(),
-            None => match discover_mt7601u() {
+            None => match discover_wifi_iface() {
                 Some(i) => i,
                 None => {
                     {
                         let mut r = state.radio.write().unwrap();
                         r.ready = false;
-                        r.error = Some("MT7601U dongle not found".to_string());
+                        r.error = Some("no usable WiFi adapter found".to_string());
                     }
                     std::thread::sleep(RETRY_DELAY);
                     continue;
@@ -890,7 +938,11 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
             },
         };
 
-        eprintln!("pwifi: configuring MT7601U interface {} on channel 14", iface);
+        let drv = iface_driver_name(&iface).unwrap_or_else(|| "unknown".into());
+        eprintln!(
+            "pwifi: configuring interface {} ({}) on channel 14",
+            iface, drv
+        );
         if let Err(e) = setup_monitor_ch14(&iface) {
             eprintln!("pwifi: monitor setup on {} failed: {}", iface, e);
             {

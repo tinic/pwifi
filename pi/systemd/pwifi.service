@@ -1,5 +1,5 @@
 [Unit]
-Description=pwifi camera receiver, recorder, RTSP and web server (MT7601U ch14)
+Description=pwifi camera receiver, recorder, RTSP and web server (WiFi monitor mode on ch14)
 After=network-online.target
 Wants=network-online.target
 

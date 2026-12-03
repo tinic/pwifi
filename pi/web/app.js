@@ -557,7 +557,7 @@ async function poll() {
       if (lastRadio.rssi_dbm != null) parts.push(`${lastRadio.rssi_dbm} dBm`);
       if (lastRadio.emulator) parts.push(`link: ${lastRadio.emulator.phase}`);
       if (lastRadio.error) parts.push(lastRadio.error);
-      $('#empty-detail').textContent = parts.join(' · ') || 'Waiting for MT7601U adapter...';
+      $('#empty-detail').textContent = parts.join(' · ') || 'Waiting for WiFi adapter...';
     }
     for (const c of st.cameras || []) {
       let e = cams.get(c.name);

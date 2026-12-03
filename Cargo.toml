@@ -2,7 +2,7 @@
 name = "pwifi"
 version = "0.2.0"
 edition = "2021"
-description = "Single-binary receiver, monitor emulator, recorder, RTSP and web server for VEKOOTO VK7Pro / Mars pWiFi cameras (MT7601U)"
+description = "Single-binary receiver, monitor emulator, recorder, RTSP and web server for VEKOOTO VK7Pro / Mars pWiFi cameras"
 license = "MIT"
 
 [dependencies]

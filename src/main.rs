@@ -15,7 +15,7 @@ use fmp4::{
     build_frame_fragment, build_init_segment, frame_duration_90k, strip_start_code, us_to_90k,
 };
 use radio::{
-    discover_mt7601u, open_raw_socket, run_radio_loop, setup_monitor_ch14, AppState, RadioConfig,
+    discover_wifi_iface, open_raw_socket, run_radio_loop, setup_monitor_ch14, AppState, RadioConfig,
 };
 use radiotap::{parse_radiotap, read_pcap_records, PcapRecord};
 use reasm::{CompletedFrame, Reassembler};
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 #[command(
     name = "pwifi",
     version,
-    about = "Single-binary receiver, monitor emulator, recorder, RTSP and web server for VEKOOTO VK7Pro / Mars pWiFi cameras (MT7601U)"
+    about = "Single-binary receiver, monitor emulator, recorder, RTSP and web server for VEKOOTO VK7Pro / Mars pWiFi cameras"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -41,9 +41,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the live MT7601U receiver, optional monitor emulator, recorder, web UI, and RTSP server.
+    /// Run the live WiFi receiver, optional monitor emulator, recorder, web UI, and RTSP server.
     Run {
-        /// MT7601U wireless interface name (auto-detected if omitted).
+        /// Wireless interface name (auto-detected if omitted).
         #[arg(long)]
         iface: Option<String>,
         /// HTTP / WebSocket / HLS listen port.
@@ -105,9 +105,9 @@ enum Command {
         #[arg(long)]
         camera: Option<String>,
     },
-    /// Passively listen on MT7601U ch14 and report heard cameras and vendor monitors.
+    /// Passively listen on ch14 and report heard cameras and vendor monitors.
     Listen {
-        /// MT7601U wireless interface name (auto-detected if omitted).
+        /// Wireless interface name (auto-detected if omitted).
         #[arg(long)]
         iface: Option<String>,
         /// Listen duration in seconds.
@@ -526,7 +526,7 @@ fn cmd_extract(
 fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
     let iface = match iface_opt {
         Some(i) => i.to_string(),
-        None => discover_mt7601u().ok_or_else(|| "no MT7601U interface found".to_string())?,
+        None => discover_wifi_iface().ok_or_else(|| "no usable WiFi interface found".to_string())?,
     };
     setup_monitor_ch14(&iface).map_err(|e| format!("setup {}: {}", iface, e))?;
     let fd = open_raw_socket(&iface).map_err(|e| format!("open socket {}: {}", iface, e))?;

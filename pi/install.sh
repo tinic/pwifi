@@ -1,9 +1,9 @@
 #!/bin/sh
-# pwifi installer for a Raspberry Pi (Raspberry Pi OS / Debian, arm64) with an MT7601U USB WiFi dongle.
+# pwifi installer for a Raspberry Pi (Raspberry Pi OS / Debian, arm64) with a single USB WiFi dongle.
 #
 # Sets up:
 #   - single statically linked Rust binary (/opt/pwifi/pwifi) providing:
-#     MT7601U channel 14 monitor receiver, optional monitor emulator,
+#     channel 14 monitor receiver, optional monitor emulator,
 #     fMP4 disk recording (/var/lib/pwifi/recordings), RTSP (:8554), and web UI (:80)
 #   - a single systemd service (pwifi.service) that starts on boot
 #   - optionally a WiFi access point on the Pi's built-in WiFi for tablet/phone/laptop
@@ -54,12 +54,12 @@ echo "== installing binary and directories"
 install -d /opt/pwifi /var/lib/pwifi /var/lib/pwifi/recordings
 install -m 755 "$BIN_PATH" /opt/pwifi/pwifi
 
-echo "== keeping NetworkManager off the MT7601U dongle"
+echo "== keeping NetworkManager off the USB WiFi monitor dongle"
 install -d /etc/NetworkManager/conf.d
 cat > /etc/NetworkManager/conf.d/90-pwifi.conf <<'EOF'
 [keyfile]
-# MT7601U USB dongle listens to the cameras in monitor mode; NetworkManager must not touch it
-unmanaged-devices=driver:mt7601u
+# Keep NetworkManager off USB WiFi dongles used in monitor mode (built-in wlan0 stays managed for the AP)
+unmanaged-devices=driver:mt7601u;driver:ath9k_htc;driver:rt2800usb;driver:mt76x2u;driver:mt76x0u;driver:aic8800_fdrv
 EOF
 systemctl reload NetworkManager 2>/dev/null || true
 

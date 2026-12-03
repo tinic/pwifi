@@ -1,6 +1,6 @@
 # pwifi
 
-Watch and record **VEKOOTO VK7Pro** (and other Mars Semiconductor "pWiFi") wireless backup cameras on a Raspberry Pi or Linux machine using a single cheap **MT7601U** USB WiFi dongle.
+Watch and record **VEKOOTO VK7Pro** (and other Mars Semiconductor "pWiFi") wireless backup cameras on a Raspberry Pi or Linux machine using a single USB WiFi adapter.
 
 Everything ships as a **single statically linked Rust binary** (`pwifi`) with no external media server or Python runtime required:
 
@@ -12,7 +12,7 @@ Everything ships as a **single statically linked Rust binary** (`pwifi`) with no
 ## Requirements
 
 - **Linux host** — Raspberry Pi (3B+ / 4 / 5 / Zero 2 W, 64-bit) or any Linux PC.
-- **MT7601U USB WiFi dongle** — the inexpensive 150 Mbps USB adapters (`148f:7601`). It is the only chipset supported: it handles channel 14 monitor mode and packet injection out of the box in mainline Linux.
+- **Single USB WiFi adapter** — any adapter whose Linux driver supports monitor mode on **channel 14 (2484 MHz)** (`iw reg set JP`). An **MT7601U** ("150 Mbps" USB dongle, `148f:7601`) is recommended and best tested because it supports both channel 14 monitor mode and packet injection (required for `--emulate`) out of the box in mainline Linux. Use `--iface <name>` to pick a specific interface if needed.
 - **Runtime tools** — `iw` and `ip` (for monitor mode on channel 14), plus `ffmpeg` only if a browser needs the on-demand H.264 fallback.
 
 ## Quick Start
@@ -78,7 +78,7 @@ By default `pwifi` listens passively while the vendor monitor stays powered on. 
 
 | Command | Description |
 |---|---|
-| `pwifi run [OPTIONS]` | Run the MT7601U receiver, optional monitor emulator, recorder, web server (`:80`), and RTSP server (`:8554`). |
+| `pwifi run [OPTIONS]` | Run the single-adapter WiFi receiver, optional monitor emulator, recorder, web server (`:80`), and RTSP server (`:8554`). |
 | `pwifi listen [--seconds 10]` | Passively scan channel 14 and print heard cameras (`addr1`, `pair` ID, RSSI). |
 | `pwifi extract <in.pcap> [out] [--mp4] [--list] [--camera <pair>]` | Extract H.265 video (raw Annex-B or fragmented MP4) per camera from a radiotap capture and print packet/loss statistics. |
 
