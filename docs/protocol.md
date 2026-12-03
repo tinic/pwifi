@@ -75,7 +75,7 @@ Each block starts with a 16-byte header and occupies `ceil((16 + length) / 512)`
 
 The camera firmware builds these blocks in a ring buffer. The function is at offset `0x560d8` of the decompressed app (see [hardware.md](hardware.md)): it writes the magic, length, counter and timestamp, then copies the optional 16-byte frame header followed by the data.
 
-**A packet does not always begin a block.** When a block is larger than the packet or a retransmission sends a subset of units, a packet can start in the middle of a block (no `rdhM` at body +16) and then begin a new `rdhM` block at body +528 or +1040. `pwifi_extract.py` therefore reassembles at the **512-byte unit level** first (matching the camera's 2048-unit ring buffer and the monitor's own per-unit bitmap), and parses `rdhM` / `dneM` / `pmjM` across the contiguous stream of units.
+**A packet does not always begin a block.** When a block is larger than the packet or a retransmission sends a subset of units, a packet can start in the middle of a block (no `rdhM` at body +16) and then begin a new `rdhM` block at body +528 or +1040. `pwifi` (`src/reasm.rs`) therefore reassembles at the **512-byte unit level** first (matching the camera's 2048-unit ring buffer and the monitor's own per-unit bitmap), and parses `rdhM` / `dneM` / `pmjM` across the contiguous stream of units.
 
 Two other 4-byte markers can appear at a unit boundary in the ring buffer:
 
@@ -107,7 +107,7 @@ Because each P-frame depends on the one before it, **one lost frame damages ever
 
 The monitor acknowledges what it receives in its 148-byte status frames (its acknowledgement counters appear to be the two u16 values at body offset 0x2c). The camera resends missing units in new packets that use the same unit number.
 
-We saw a resent unit whose payload differed from the first copy in 3 bytes, even though both copies had a valid 802.11 FCS. So the first copy can be corrupt before it ever reaches the radio. **When the same unit arrives twice, keep the newest copy.** `pwifi_extract.py` does this.
+We saw a resent unit whose payload differed from the first copy in 3 bytes, even though both copies had a valid 802.11 FCS. So the first copy can be corrupt before it ever reaches the radio. **When the same unit arrives twice, keep the newest copy.** `pwifi` (`src/reasm.rs`) does this.
 
 ### What a listener loses (measured)
 

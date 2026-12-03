@@ -4,18 +4,18 @@ How to get a Linux machine to receive the camera's video frames.
 
 ## What you need
 
-- **A Linux machine.** A Raspberry Pi is fine; we used a Pi 3B+ running Raspberry Pi OS / Debian trixie, kernel 6.18.
+- **A Linux machine.** A Raspberry Pi is fine; tested on a Pi 3B+ running Raspberry Pi OS / Debian trixie, kernel 6.18.
 - **A USB WiFi adapter that supports monitor mode and can tune to channel 14.**
-- **Packages:** `iw`, `tcpdump`, `python3` and `ffmpeg` (for playback): `sudo apt install iw tcpdump python3 ffmpeg`.
+- **Tools:** `iw`, `tcpdump`, `pwifi` (built with `cargo build --release`), and `ffmpeg` / `ffplay` for playback.
 
 ### Adapters
 
-| Adapter | Chip (USB ID) | Driver | Channel 14 monitor | Notes |
-|---|---|---|---|---|
-| Generic "150Mbps" USB dongle | MediaTek/Ralink **MT7601U** (`148f:7601`) | in-kernel `mt7601u` | **Works** | Receives about 98.6% of the camera's frames with the dongle a few metres away. This is what we use. |
-| Tenda USB WiFi 6 dongle | AICSemi **AIC8800D80** (`a69c:5725` storage mode → `a69c:8d80` → `2604:0020`) | out-of-tree aic8800 (build with `pi/aic8800/build.sh`) | **Works** | Needs the two driver fixes in `build.sh`. With a good power supply it receives about as well as the MT7601U (3% vs 2.6% packets missed); with the two merged, lost video data drops about 5×. |
-| Edimax EW-7811Un | Realtek RTL8188CUS | in-kernel `rtl8192cu` | Not tested yet | Monitor mode works on channel 11 |
-| Raspberry Pi built-in | Broadcom BCM43455 | brcmfmac + nexmon | Not tested yet | Needs nexmon firmware for monitor mode |
+| Adapter | Chip (USB ID) | Driver | Channel 14 monitor | Packet injection | Notes |
+|---|---|---|---|---|---|
+| Generic "150Mbps" USB dongle | MediaTek/Ralink **MT7601U** (`148f:7601`) | in-kernel `mt7601u` | **Works** | **Works** | Recommended. Receives cleanly and supports `--emulate` out of the box in mainline Linux. |
+| Tenda USB WiFi 6 dongle | AICSemi **AIC8800D80** (`a69c:5725` → `2604:0020`) | out-of-tree `aic8800` | Works (patched) | No | Passive receive only; requires a patched out-of-tree driver rebuilt after kernel updates. |
+| Edimax EW-7811Un | Realtek **RTL8192CU / RTL8188CUS** | in-kernel `rtl8192cu` | **No** | — | Kernel refuses channel 14 ("channel is disabled"). |
+| Raspberry Pi built-in | Broadcom **BCM43455** | `brcmfmac` | No (stock) | — | Reserved for the Pi's WiFi / AP; `pwifi` skips `brcmfmac` automatically. |
 
 If you try another adapter, please report whether it works.
 
@@ -46,21 +46,23 @@ If you try another adapter, please report whether it works.
 
    If you see those, you have a pWiFi system.
 
-4. Record some video:
+4. Record some video and extract it with `pwifi extract`:
 
    ```sh
    sudo timeout 60 tcpdump -i wlan1 -w capture.pcap
-   python3 tools/pwifi_extract.py capture.pcap -o video.h265
+   pwifi extract capture.pcap video.mp4 --mp4
+   ```
+
+   Or extract raw Annex-B H.265 (or list all cameras in a multi-camera capture with `--list` / select one with `--camera <pair_id>`):
+
+   ```sh
+   pwifi extract capture.pcap video.h265
    ffmpeg -flags2 +showall -f hevc -framerate 30 -i video.h265 -c copy -tag:v hvc1 video.mp4
    ```
 
-   Or watch it live:
+   To watch live instead of using `tcpdump`, run `sudo pwifi run` and open `http://<host>/` (or `rtsp://<host>:8554/cam1`).
 
-   ```sh
-   sudo tcpdump -i wlan1 -U -w - | python3 tools/pwifi_extract.py - | ffplay -flags2 +showall -f hevc -framerate 30 -
-   ```
-
-   Output starts at the next key frame. Key frames come about every 15 seconds, so **expect up to 15 seconds of nothing at first**.
+   Output starts at the next key frame. Key frames come every ~15–18 seconds, so in offline captures **expect up to ~18 seconds before the first IDR**.
 
 ## Troubleshooting
 

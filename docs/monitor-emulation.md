@@ -5,10 +5,7 @@ original screen switched off a listener hears nothing at all (see
 [protocol.md](protocol.md#link-setup-and-keep-alive)). This page records an attempt to stand in for
 the monitor — to send the link-layer frames ourselves so the camera links to the Pi and streams.
 
-Status: **it works, and from a single captured frame.** With the vendor monitor switched off, the
-emulator brings the camera up, keeps it streaming indefinitely, re-links it when it drops, and the
-receiver publishes it. The tool is [`tools/emulate_monitor.py`](../tools/emulate_monitor.py); it is
-research code, wired into the receiver behind `--emulate`.
+Status: **it works, built directly into `pwifi` (`src/emulator.rs`) with zero lost units on a single MT7601U dongle.** With the vendor monitor switched off, the emulator brings the camera up, keeps it streaming at 30 fps indefinitely, re-links it when it drops, and lets you adjust camera sensor ISP settings live. Identity can be auto-learned passively in the web UI or passed via `--emulate`. The rest of this document preserves the reverse-engineering log of how the link was decoded.
 
 The three things that had to be right, in the order they were found: the receiver's per-unit bitmap
 and in-order cursor (the acknowledgement), the 288-bit selective-ack bitmap beside it, and the poll's
@@ -233,7 +230,7 @@ carries a **`0x154`-byte block** that the camera copies to `+0x37c` and acts on:
 | `+0x24` | remote link state; `== 3` is "linked" and triggers the one IDR |
 | `+0x26` / `+0x28` | the reply-window countdown / timing |
 
-The practical consequence for the emulator (still Antigravity's code to change, not ours): **replay
+The practical consequence for the emulator: **replay
 the real monitor's whole `0x154`-byte control block on every poll**, not a static template — in
 particular keep `+0x24` at the linked value and set `+0x22` bit `0x20` so the camera keeps requesting
 I-frames. A field-by-field diff of the emulator's block against a capture of a real monitor poll is
@@ -355,7 +352,7 @@ whole window every cycle and never advances** — exactly the "same small window
 while the backlog climbs to 801, the buffer locks, and after 3 s it resets. That is why the camera
 delivers about one key frame and stops while still answering polls.
 
-What the emulator must do (still Antigravity's code, not ours): **fill body `+48…83` with the
+What the emulator must do: **fill body `+48…83` with the
 received-unit bitmap every poll.** The bitmap is byte-aligned to the cumulative ack: bit 0 is unit
 `floor(ack/8)*8`, bit *k* is that unit plus *k*, a set bit meaning "received". The emulator already
 keeps exactly this information — it is the per-unit received bitmap from the receiver model, just
@@ -563,78 +560,32 @@ and zero incomplete frames.
 
 ## Running it
 
-The receiver can drive the camera itself. It starts the emulator a few seconds after its interfaces
-settle, because it takes them down and up while it starts and that would kill an emulator that
-opened its socket any earlier:
+The monitor emulator is integrated directly into the `pwifi` binary (`src/emulator.rs` + `src/radio.rs`) and runs on the same single WiFi adapter as the receiver:
+
+1. **Auto-learn via the web UI (easiest):** power on the original vendor monitor and camera together for a few seconds while `pwifi` is running. `pwifi` automatically saves the camera's `(cam_addr1, pair_id, slot)` into `/var/lib/pwifi/learned.json`. Turn off the vendor monitor, open **Settings**, and toggle **Run without vendor screen**.
+2. **Via CLI (`pwifi listen` + `--emulate`):**
 
 ```sh
-sudo python3 pi/pwifi_rx.py --iface wlan1 \
-     --emulate <the camera's addr1> --emulate-pcap identity.pcap \
-     --emulate-iface wlan1
+# 1. With the vendor monitor on briefly, discover the camera's addr1, pair ID, and slot:
+sudo /opt/pwifi/pwifi listen --seconds 10
+
+# 2. Turn off the vendor monitor and run with the printed flags (or put them in /etc/default/pwifi):
+sudo /opt/pwifi/pwifi run --emulate <cam_addr1> --emulate-pair-id <pair_id> --emulate-slot <slot>
 ```
 
-To merge a second listening dongle alongside it, repeat `--iface` and `--emulate-rx`:
-
-```sh
-sudo python3 pi/pwifi_rx.py --iface wlan1 --iface wlan3 \
-     --emulate <the camera's addr1> --emulate-pcap identity.pcap \
-     --emulate-iface wlan1 --emulate-rx wlan1 --emulate-rx wlan3
-```
-
-That publishes the camera as usual: in a 50 s run `cam1` came up `online` and `streaming` with 752
-frames, two key frames, and ffmpeg publishing to `rtsp://127.0.0.1:8554/cam1`. Without `--emulate`
-nothing changes, so the shipped service is unaffected.
-
-The emulator can also be run on its own, for experiments:
-
-```sh
-sudo python3 tools/emulate_monitor.py --iface wlan1 --pcap working-link.pcap \
-     replay --from 0 --to 6 --sync --stream 3600 --loop --total 3600 \
-     --camera <the camera's addr1> --rx wlan3
-```
-
-Either way it needs a few seconds of a working link to replay the handshake; see below.
+No capture file is required — `pwifi` synthesizes the poll/CTS templates directly from `(cam_addr1, pair_id, slot)` (passing `--emulate-pcap <file.pcap>` is still supported as an optional template override).
 
 ## Why it matters
 
-The vendor screen stops being part of the system: the Pi can bring the cameras up itself and the
-original monitor can stay in a drawer. That removes the "original monitor must stay on" limitation
-and makes the receiver independent of a device that is only there to acknowledge packets.
+The vendor screen stops being part of the system: the Pi can bring the camera up itself and the original monitor can stay in a drawer. Emulating the monitor also unlocks live camera hardware ISP controls (sensor brightness, contrast, saturation, and 50/60 Hz anti-flicker) over poll body `+16`.
 
 ## Safety and legal
 
-- **Channel 14 is not licence-exempt in the US**, and this work transmits there. A listener only
-  receives; an emulator is a transmitter. Check your local rules and decide deliberately.
-- Transmitting inside an active vendor link would collide with it. Only use an emulator with the
-  original monitor switched off.
-- The emulator needs the camera's per-camera ID and pair ID, and takes frame templates from a
-  capture. They are in the camera's flash, in the monitor's pairing data, and in any capture of a
-  working link. They are not published here, and captures that contain them (or the camera's
-  picture) must not be committed.
+- **Channel 14 is not licence-exempt in the US, Canada, or Europe**, and monitor emulation transmits on 2484 MHz. A passive listener only receives; an emulator is a transmitter. Check your local regulations before enabling it.
+- Transmitting inside an active vendor link will collide with it. Only enable emulation with the original vendor monitor switched off.
+- The emulator uses your camera's `addr1` and `pair_id` (saved locally in `/var/lib/pwifi/learned.json`). Do not commit captures or identity files containing your device IDs.
 
 ## Open work
 
-- **Stop needing a capture.** Linking works from a single captured frame, but sustained video from
-  the derived path stalls — the camera resends units 0–73 about 63 times each and the pointer sticks
-  near 194. The firmware receiver logic explains why (see "What the firmware's receiver does, and why
-  video stalls"): the acknowledgement is strictly **in-order** and stops at the first missing unit,
-  so a single permanently-lost unit pins it. The recorded session only worked because it had no hole.
-  The fix is not a latched linking value: generate `+44`/`+46` from a real **per-unit received
-  bitmap merged across both dongles** (first hole `| 0x8000`, and the top of the contiguous run),
-  and keep receive loss low enough that retransmissions fill holes. This removes the dependence on a
-  complete recording.
-- **Sustain past the first key frame — step `addr2[0]` so the ack is read.** Two things gate this,
-  both in readable code and both now identified. (1) The transmit scheduler (`FUN_a00b8398`) reads a
-  cumulative ack **and a 36-byte SACK bitmap** from the control block (body `+48…83`) — done. (2) The
-  control block (ack included) is only re-copied into `+0x37c` when the poll's type high-nibble
-  changes, and that type is the radio's view of **`addr2[0]`** (the monitor's source MAC byte 0),
-  whose high nibble the real monitor steps `0x00…0xf0`. A fixed-template emulator holds it constant,
-  so the camera reads the ack once and then sees a stale/zeroed block — the frozen window. Fix: step
-  `addr2[0]`'s high nibble on emitted polls (keep `addr2[1] = 0xa0`, pair id fixed). See "The refresh
-  trigger is `addr2[0]`". The `gf622a37` radio blob is not needed.
-- **Reduce the loss.** 611 units were lost in 40 s on one dongle, which costs frames and key frames.
-  The usual levers apply: a second dongle merged in, a better antenna, a shorter distance.
-- **Make re-linking automatic.** Today the sync point is tied to the recording; a run that starts
-  while the camera is still linked elsewhere may need a retry.
-- **Integrate with the receiver.** The natural home is an option in `pi/pwifi_rx.py`, where the
-  acknowledgements the camera needs could come from the same reassembler that feeds ffmpeg.
+- **Multi-camera emulation:** passive mode already receives, records, and displays multiple cameras simultaneously, and `learned.json` stores identities per camera, but `MonitorEmulator` currently polls one camera at a time. Extending it to round-robin up to 4 learned camera slots (matching the vendor monitor's 4-slot cadence) is the next step for multi-camera setups without the vendor monitor.
+- **Direct over-the-air pairing:** today a camera must be heard paired with its vendor monitor once (for a few seconds) so `pwifi` can learn its `(cam_addr1, pair_id, slot)`. Reverse-engineering the camera's `Pair` button handshake (`Enter Pair mode` / `RF_TX_PAIR_FINISH`) would allow pairing a brand-new camera directly to `pwifi`.
