@@ -320,7 +320,99 @@ async fn handle_http(
             )
             .await
         }
+        ("POST", "/api/recordings/clear") | ("DELETE", "/api/recordings") => {
+            #[derive(serde::Deserialize, Default)]
+            struct ClearReq {
+                cam: Option<String>,
+            }
+            let body_cam = if !req.body.is_empty() {
+                serde_json::from_slice::<ClearReq>(&req.body)
+                    .ok()
+                    .and_then(|r| r.cam)
+            } else {
+                None
+            };
+            let cam_raw = req
+                .query
+                .get("cam")
+                .cloned()
+                .or(body_cam)
+                .unwrap_or_default();
+            let cam_opt = if cam_raw.is_empty() || cam_raw == "all" {
+                None
+            } else {
+                Some(cam_raw.as_str())
+            };
+            match state.clear_recordings(cam_opt) {
+                Ok((deleted, freed_bytes)) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"deleted\":{},\"freed_bytes\":{}}}",
+                        deleted, freed_bytes
+                    );
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}", e);
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
         ("GET", "/api/recording") => handle_recording_file(&state, &mut stream, &req).await,
+        ("DELETE", "/api/recording") => {
+            let cam = req.query.get("cam").map(|s| s.as_str()).unwrap_or("");
+            let file = req.query.get("file").map(|s| s.as_str()).unwrap_or("");
+            match state.delete_recording(cam, file) {
+                Ok(freed_bytes) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"deleted\":1,\"freed_bytes\":{}}}",
+                        freed_bytes
+                    );
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    write_response(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        b"{\"error\":\"recording not found\"}",
+                    )
+                    .await
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}", e);
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+            }
+        }
         _ => write_response(&mut stream, "404 Not Found", "text/plain", &[], b"Not Found").await,
     }
 }

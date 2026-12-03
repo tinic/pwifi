@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=11">
 <title>pwifi HUD</title>
 </head>
 <body class="hud-awake">
@@ -96,6 +96,10 @@
     <select id="rec-cam" aria-label="Camera"></select>
     <button class="close-btn" value="close" title="Close" aria-label="Close">✕</button>
   </form>
+  <div class="rec-bar">
+    <span id="rec-summary" class="rec-summary"></span>
+    <button id="btn-clear-recs" type="button" class="danger-btn" hidden>Clear all</button>
+  </div>
   <div id="rec-body">
     <video id="rec-video" controls playsinline hidden></video>
     <ol id="rec-list"></ol>
@@ -112,6 +116,6 @@
   <p class="hint">Tip: tap anywhere on the video to show or hide controls. Add this page to your home screen for full-screen kiosk mode.</p>
 </dialog>
 
-<script src="app.js?v=10"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>

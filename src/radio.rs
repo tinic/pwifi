@@ -44,7 +44,9 @@ const CAMERA_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LABEL_CHARS: usize = 40;
 
 // Recording
-const PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+/// Automatically delete oldest recordings across all cameras once disk usage reaches this percent.
+const MAX_DISK_USAGE_PCT: f64 = 80.0;
 /// A recording waits for a key frame to rotate, but no longer than this past its length.
 const MAX_SEGMENT_OVERRUN_SECS: u64 = 60;
 /// Files smaller than this hold no video and are not listed.
@@ -216,10 +218,20 @@ pub struct CameraStatusJson {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DiskUsage {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
+    pub used_pct: f64,
+    pub limit_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
     pub ts: f64,
     pub interfaces: HashMap<String, u64>,
     pub radio: InterfaceStatus,
+    pub disk: Option<DiskUsage>,
     pub cameras: Vec<CameraStatusJson>,
 }
 
@@ -561,6 +573,7 @@ pub struct AppState {
     pub hubs: RwLock<HashMap<String, Arc<CameraHub>>>,
     pub radio: RwLock<InterfaceStatus>,
     pub settings_gen: AtomicU64,
+    pub rec_clear_gen: Arc<AtomicU64>,
     pub shutdown: AtomicBool,
     rt_handle: tokio::runtime::Handle,
 }
@@ -590,6 +603,7 @@ impl AppState {
             hubs: RwLock::new(HashMap::new()),
             radio: RwLock::new(InterfaceStatus::default()),
             settings_gen: AtomicU64::new(1),
+            rec_clear_gen: Arc::new(AtomicU64::new(0)),
             shutdown: AtomicBool::new(false),
             rt_handle,
         });
@@ -749,12 +763,15 @@ impl AppState {
 
         let rec_tx = if self.retain_hours > 0.0 {
             let (tx, rx) = mpsc::unbounded_channel();
-            let rec_dir = self.data_dir.join("recordings").join(&cam_name);
+            let rec_root = self.data_dir.join("recordings");
+            let rec_dir = rec_root.join(&cam_name);
             let seg_secs = self.record_segment_secs;
             let retain_h = self.retain_hours;
             let name_clone = cam_name.clone();
+            let clear_gen = Arc::clone(&self.rec_clear_gen);
             self.rt_handle.spawn(async move {
-                recorder_task(name_clone, rec_dir, seg_secs, retain_h, rx).await;
+                recorder_task(name_clone, rec_root, rec_dir, seg_secs, retain_h, clear_gen, rx)
+                    .await;
             });
             Some(tx)
         } else {
@@ -848,12 +865,84 @@ impl AppState {
             .unwrap_or_default()
             .as_secs_f64();
 
+        let rec_root = self.data_dir.join("recordings");
+        let disk = disk_usage(&rec_root).or_else(|| disk_usage(&self.data_dir));
+
         StatusResponse {
             ts,
             interfaces,
             radio,
+            disk,
             cameras,
         }
+    }
+
+    /// Delete one recorded `.mp4` file for `cam`, returning freed bytes.
+    pub fn delete_recording(&self, cam: &str, file: &str) -> io::Result<u64> {
+        if !is_safe_cam_name(cam) || !is_safe_filename(file) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid recording parameters",
+            ));
+        }
+        let path = self.data_dir.join("recordings").join(cam).join(file);
+        let size = fs::metadata(&path)?.len();
+        fs::remove_file(&path)?;
+        self.rec_clear_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(size)
+    }
+
+    /// Delete all recorded `.mp4` files for one camera (or all cameras if `cam` is `None`).
+    /// Bumps `rec_clear_gen` so active recorder tasks close open handles and reclaim disk space immediately.
+    pub fn clear_recordings(&self, cam: Option<&str>) -> io::Result<(usize, u64)> {
+        let rec_root = self.data_dir.join("recordings");
+        let dirs: Vec<PathBuf> = match cam {
+            Some(c) => {
+                if !is_safe_cam_name(c) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid camera name",
+                    ));
+                }
+                vec![rec_root.join(c)]
+            }
+            None => match fs::read_dir(&rec_root) {
+                Ok(rd) => rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            },
+        };
+
+        let mut deleted = 0usize;
+        let mut freed = 0u64;
+        for dir in dirs {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("mp4") {
+                    continue;
+                }
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(&p).is_ok() {
+                    deleted += 1;
+                    freed += sz;
+                }
+            }
+        }
+        self.rec_clear_gen.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "pwifi: cleared {} recording(s) ({:.1} MB) for {}",
+            deleted,
+            freed as f64 / 1_048_576.0,
+            cam.unwrap_or("all cameras")
+        );
+        Ok((deleted, freed))
     }
 }
 
@@ -877,9 +966,11 @@ fn save_json_atomic<T: Serialize>(path: &Path, val: &T) -> io::Result<()> {
 /// Background continuous fMP4 recorder for one camera. Runs off the radio thread.
 async fn recorder_task(
     cam_name: String,
+    rec_root: PathBuf,
     dir: PathBuf,
     seg_secs: u64,
     retain_hours: f64,
+    clear_gen: Arc<AtomicU64>,
     mut rx: mpsc::UnboundedReceiver<Arc<LiveFrame>>,
 ) {
     if let Err(e) = fs::create_dir_all(&dir) {
@@ -888,6 +979,7 @@ async fn recorder_task(
     }
 
     struct ActiveFile {
+        path: PathBuf,
         file: BufWriter<File>,
         started_at: Instant,
         last_flush: Instant,
@@ -899,12 +991,25 @@ async fn recorder_task(
     }
 
     let mut active: Option<ActiveFile> = None;
+    let mut last_clear = clear_gen.load(Ordering::Relaxed);
     let mut last_prune = Instant::now() - 2 * PRUNE_INTERVAL;
 
     while let Some(lf) = rx.recv().await {
         let now = Instant::now();
+
+        // If recordings were cleared from the UI, close our current file handle immediately
+        // so unlinked disk blocks are reclaimed right away and start fresh at the next IDR.
+        let cur_clear = clear_gen.load(Ordering::Relaxed);
+        if cur_clear != last_clear {
+            last_clear = cur_clear;
+            if let Some(af) = active.take() {
+                drop(af);
+            }
+        }
+
         if now.saturating_duration_since(last_prune) >= PRUNE_INTERVAL {
-            prune_old_recordings(&dir, retain_hours);
+            let active_path = active.as_ref().map(|a| a.path.as_path());
+            prune_recordings(&rec_root, &dir, retain_hours, MAX_DISK_USAGE_PCT, active_path);
             last_prune = now;
         }
 
@@ -925,6 +1030,9 @@ async fn recorder_task(
             if let Some(mut af) = active.take() {
                 let _ = af.file.flush();
             }
+            prune_recordings(&rec_root, &dir, retain_hours, MAX_DISK_USAGE_PCT, None);
+            last_prune = now;
+
             if lf.frame.is_idr {
                 let vps = strip_start_code(&lf.frame.vps);
                 let sps = strip_start_code(&lf.frame.sps);
@@ -938,6 +1046,7 @@ async fn recorder_task(
                             let (init, _) = build_init_segment(vps, sps, pps);
                             if file.write_all(&init).is_ok() {
                                 active = Some(ActiveFile {
+                                    path,
                                     file,
                                     started_at: now,
                                     last_flush: now,
@@ -947,6 +1056,8 @@ async fn recorder_task(
                                     sps: lf.frame.sps.clone(),
                                     pps: lf.frame.pps.clone(),
                                 });
+                            } else {
+                                let _ = fs::remove_file(&path);
                             }
                         }
                         Err(e) => {
@@ -982,26 +1093,165 @@ async fn recorder_task(
     }
 }
 
-fn prune_old_recordings(dir: &Path, retain_hours: f64) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let cutoff = SystemTime::now()
+/// Query filesystem capacity/usage for `path` (matches `df`'s percentage calculation).
+pub fn disk_usage(path: &Path) -> Option<DiskUsage> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut vfs) } != 0 {
+            return None;
+        }
+        let frsize = if vfs.f_frsize > 0 {
+            vfs.f_frsize as u64
+        } else {
+            vfs.f_bsize as u64
+        };
+        let total = (vfs.f_blocks as u64).saturating_mul(frsize);
+        let free = (vfs.f_bfree as u64).saturating_mul(frsize);
+        let avail = (vfs.f_bavail as u64).saturating_mul(frsize);
+        let used = total.saturating_sub(free);
+        let df_denom = used.saturating_add(avail);
+        if df_denom == 0 {
+            return None;
+        }
+        let used_pct = ((used as f64 / df_denom as f64) * 1000.0).round() / 10.0;
+        Some(DiskUsage {
+            total_bytes: total,
+            used_bytes: used,
+            avail_bytes: avail,
+            used_pct,
+            limit_pct: MAX_DISK_USAGE_PCT,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Prune recordings by retention age (in `cam_dir`) and by 80% disk-usage ceiling
+/// (oldest `.mp4` files across all cameras under `rec_root`).
+fn prune_recordings(
+    rec_root: &Path,
+    cam_dir: &Path,
+    retain_hours: f64,
+    max_disk_pct: f64,
+    active_path: Option<&Path>,
+) {
+    let now = SystemTime::now();
+    let cutoff = now
         .checked_sub(Duration::from_secs_f64(retain_hours * 3600.0))
         .unwrap_or(UNIX_EPOCH);
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("mp4") {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(mtime) = meta.modified() {
-                if mtime < cutoff {
-                    let _ = fs::remove_file(&p);
+    let empty_cutoff = now.checked_sub(Duration::from_secs(30)).unwrap_or(UNIX_EPOCH);
+
+    if let Ok(rd) = fs::read_dir(cam_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("mp4") {
+                continue;
+            }
+            if active_path == Some(p.as_path()) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mtime) = meta.modified() {
+                    if mtime < cutoff || (meta.len() == 0 && mtime < empty_cutoff) {
+                        let _ = fs::remove_file(&p);
+                    }
                 }
             }
         }
     }
+
+    let initial_pct = disk_usage(rec_root).map(|d| d.used_pct).unwrap_or(0.0);
+    if initial_pct >= max_disk_pct {
+        let (deleted, freed) = prune_oldest_while_over_limit(rec_root, active_path, || {
+            disk_usage(rec_root)
+                .map(|d| d.used_pct >= max_disk_pct)
+                .unwrap_or(false)
+        });
+        if deleted > 0 {
+            let after_pct = disk_usage(rec_root).map(|d| d.used_pct).unwrap_or(0.0);
+            eprintln!(
+                "pwifi: disk usage {:.1}% >= {:.0}%, pruned {} oldest recording(s) ({:.1} MB, now {:.1}%)",
+                initial_pct,
+                max_disk_pct,
+                deleted,
+                freed as f64 / 1_048_576.0,
+                after_pct
+            );
+        }
+    }
+}
+
+/// Delete the oldest `.mp4` recordings across all camera subdirectories under `rec_root`
+/// while `is_over_limit()` returns `true`, skipping `active_path` (and files modified
+/// within the last 3 seconds so another camera's open file isn't unlinked mid-write).
+fn prune_oldest_while_over_limit<F>(
+    rec_root: &Path,
+    active_path: Option<&Path>,
+    mut is_over_limit: F,
+) -> (usize, u64)
+where
+    F: FnMut() -> bool,
+{
+    if !is_over_limit() {
+        return (0, 0);
+    }
+
+    let active_guard = SystemTime::now()
+        .checked_sub(Duration::from_secs(3))
+        .unwrap_or(UNIX_EPOCH);
+
+    let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let Ok(cam_dirs) = fs::read_dir(rec_root) else {
+        return (0, 0);
+    };
+    for cam_entry in cam_dirs.flatten() {
+        let cam_path = cam_entry.path();
+        if !cam_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&cam_path) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("mp4") {
+                continue;
+            }
+            if active_path == Some(p.as_path()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            if mtime > active_guard {
+                continue;
+            }
+            candidates.push((mtime, meta.len(), p));
+        }
+    }
+
+    // Oldest first across all cameras (tie-break by path for deterministic order).
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    let mut deleted = 0usize;
+    let mut freed = 0u64;
+    for (_, sz, path) in candidates {
+        if !is_over_limit() {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            deleted += 1;
+            freed += sz;
+        }
+    }
+    (deleted, freed)
 }
 
 fn iface_driver_name(iface: &str) -> Option<String> {
@@ -1563,4 +1813,94 @@ pub fn is_safe_filename(s: &str) -> bool {
         && !s.contains("..")
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn disk_limit_prunes_oldest_across_cameras_and_skips_active() {
+        let base = std::env::temp_dir().join(format!(
+            "pwifi_prune_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cam1 = base.join("cam1");
+        let cam2 = base.join("cam2");
+        fs::create_dir_all(&cam1).unwrap();
+        fs::create_dir_all(&cam2).unwrap();
+
+        let f_oldest = cam2.join("2026-01-01_00-00-00.mp4");
+        let f_second = cam1.join("2026-01-01_00-10-00.mp4");
+        let f_third = cam1.join("2026-01-01_00-20-00.mp4");
+        let f_active = cam1.join("2026-01-01_00-30-00.mp4");
+        for (p, sz) in [
+            (&f_oldest, 2000usize),
+            (&f_second, 3000usize),
+            (&f_third, 4000usize),
+            (&f_active, 5000usize),
+        ] {
+            fs::write(p, vec![0xab; sz]).unwrap();
+        }
+
+        // Backdate files with distinct mtimes (via libc::utimes on unix) so ordering is deterministic.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let set_age = |p: &Path, secs_ago: i64| {
+                let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+                let now_s = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64;
+                let tv = [
+                    libc::timeval {
+                        tv_sec: (now_s - secs_ago) as _,
+                        tv_usec: 0,
+                    },
+                    libc::timeval {
+                        tv_sec: (now_s - secs_ago) as _,
+                        tv_usec: 0,
+                    },
+                ];
+                unsafe {
+                    libc::utimes(c.as_ptr(), tv.as_ptr());
+                }
+            };
+            set_age(&f_oldest, 400);
+            set_age(&f_second, 300);
+            set_age(&f_third, 200);
+            set_age(&f_active, 100);
+        }
+
+        // Simulate filesystem starting at 84% used and dropping 3% per deleted file:
+        // needs 2 deletions (84 -> 81 -> 78 < 80).
+        let used_pct = Cell::new(84.0f64);
+        let calls = Cell::new(0usize);
+        let (deleted, freed) =
+            prune_oldest_while_over_limit(&base, Some(&f_active), || {
+                let n = calls.get();
+                // First call is entry check; subsequent calls happen before each candidate.
+                let over = used_pct.get() >= 80.0;
+                if n > 0 && over {
+                    used_pct.set(used_pct.get() - 3.0);
+                }
+                calls.set(n + 1);
+                over
+            });
+
+        assert_eq!(deleted, 2);
+        assert_eq!(freed, 5000);
+        assert!(!f_oldest.exists(), "oldest file (cam2) should be pruned first");
+        assert!(!f_second.exists(), "second oldest (cam1) should be pruned second");
+        assert!(f_third.exists(), "newer file should remain once under 80%");
+        assert!(f_active.exists(), "active file must never be pruned");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

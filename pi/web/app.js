@@ -22,6 +22,7 @@ const ui = {
 };
 const cams = new Map(); // name -> {status, player}
 let lastRadio = null;
+let lastDisk = null;
 
 const save = () => {
   for (const k of ['layout', 'fit', 'main', 'inset']) {
@@ -571,6 +572,7 @@ async function poll() {
   try {
     const st = await (await fetch('/api/status', { cache: 'no-store' })).json();
     lastRadio = st.radio || null;
+    lastDisk = st.disk || null;
     if (lastRadio) {
       const parts = [];
       if (lastRadio.name) parts.push(`${lastRadio.name}: ${lastRadio.packets} pkts`);
@@ -591,6 +593,7 @@ async function poll() {
     }
     render();
     if ($('#set-dialog').open) renderStats();
+    if ($('#rec-dialog').open) renderRecSummary();
   } catch (e) {
     $('#empty-detail').textContent = 'Cannot reach receiver: ' + e.message;
   }
@@ -598,42 +601,134 @@ async function poll() {
 
 // ---------------------------------------------------------------- recordings sheet
 const fmtDur = (s) => { s = Math.round(s); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, '0')}`; };
-const fmtMB = (b) => `${(b / 1048576).toFixed(1)} MB`;
+const fmtSize = (b) => b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GB` : `${(b / 1048576).toFixed(1)} MB`;
+
+let lastRecsCount = 0;
+let lastRecsBytes = 0;
+let clearArmTimer = null;
+
+function disarmClearBtn() {
+  clearTimeout(clearArmTimer);
+  clearArmTimer = null;
+  const btn = $('#btn-clear-recs');
+  btn.classList.remove('armed');
+  btn.textContent = 'Clear all';
+}
+
+function stopRecPlayer() {
+  const v = $('#rec-video');
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+  v.hidden = true;
+}
+
+function renderRecSummary() {
+  const parts = [];
+  if (lastRecsCount > 0) {
+    parts.push(`${lastRecsCount} clip${lastRecsCount === 1 ? '' : 's'} (${fmtSize(lastRecsBytes)})`);
+  } else {
+    parts.push('No clips');
+  }
+  if (lastDisk) {
+    parts.push(`Disk ${lastDisk.used_pct.toFixed(0)}% used (${fmtSize(lastDisk.avail_bytes)} free · auto-cleans at ${lastDisk.limit_pct.toFixed(0)}%)`);
+  }
+  $('#rec-summary').textContent = parts.join(' · ');
+  $('#btn-clear-recs').hidden = lastRecsCount === 0;
+}
 
 $('#btn-rec').addEventListener('click', () => {
   const sel = $('#rec-cam');
   sel.replaceChildren(...online().map((n) => h('option', { value: n }, cams.get(n).status.label || n)));
   sel.value = ui.main || '';
-  $('#rec-video').hidden = true;
+  stopRecPlayer();
+  disarmClearBtn();
   $('#rec-dialog').showModal();
   wakeHud(true);
   loadRecs();
 });
-$('#rec-cam').addEventListener('change', loadRecs);
+$('#rec-cam').addEventListener('change', () => { disarmClearBtn(); stopRecPlayer(); loadRecs(); });
 $('#rec-dialog').addEventListener('close', () => {
-  const v = $('#rec-video');
-  v.pause();
-  v.removeAttribute('src');
-  v.load();
+  disarmClearBtn();
+  stopRecPlayer();
   wakeHud();
+});
+
+$('#btn-clear-recs').addEventListener('click', async () => {
+  const btn = $('#btn-clear-recs');
+  const cam = $('#rec-cam').value;
+  if (!cam) return;
+  if (!btn.classList.contains('armed')) {
+    btn.classList.add('armed');
+    btn.textContent = 'Confirm clear?';
+    clearTimeout(clearArmTimer);
+    clearArmTimer = setTimeout(disarmClearBtn, 4000);
+    return;
+  }
+  disarmClearBtn();
+  btn.disabled = true;
+  try {
+    await fetch('/api/recordings/clear?cam=' + encodeURIComponent(cam), { method: 'POST' });
+    stopRecPlayer();
+    await poll();
+    await loadRecs();
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 async function loadRecs() {
   const cam = $('#rec-cam').value;
   const list = $('#rec-list');
+  disarmClearBtn();
+  lastRecsCount = 0;
+  lastRecsBytes = 0;
+  renderRecSummary();
   list.replaceChildren(h('li', {}, h('span', {}, 'Loading...')));
   if (!cam) { list.replaceChildren(h('li', {}, h('span', {}, 'No cameras.'))); return; }
   let recs = [];
-  try { recs = await (await fetch('/api/recordings?cam=' + encodeURIComponent(cam))).json(); } catch (_) { /* empty */ }
-  if (!Array.isArray(recs) || !recs.length) { list.replaceChildren(h('li', {}, h('span', {}, 'No recordings yet.'))); return; }
+  try { recs = await (await fetch('/api/recordings?cam=' + encodeURIComponent(cam), { cache: 'no-store' })).json(); } catch (_) { /* empty */ }
+  if (!Array.isArray(recs) || !recs.length) {
+    renderRecSummary();
+    list.replaceChildren(h('li', {}, h('span', {}, 'No recordings yet.')));
+    return;
+  }
+  lastRecsCount = recs.length;
+  lastRecsBytes = recs.reduce((acc, r) => acc + (r.size || 0), 0);
+  renderRecSummary();
   recs.reverse();
   list.replaceChildren(...recs.map((r) => {
     const start = new Date(r.start);
     const q = `cam=${encodeURIComponent(cam)}&file=${encodeURIComponent(r.file)}`;
+    let delTimer = null;
+    const delBtn = h('button', {
+      type: 'button',
+      class: 'del-btn',
+      onclick: async () => {
+        if (!delBtn.classList.contains('armed')) {
+          delBtn.classList.add('armed');
+          delBtn.textContent = 'Sure?';
+          delTimer = setTimeout(() => { delBtn.classList.remove('armed'); delBtn.textContent = 'Del'; }, 3000);
+          return;
+        }
+        clearTimeout(delTimer);
+        delBtn.disabled = true;
+        try {
+          await fetch('/api/recording?' + q, { method: 'DELETE' });
+          const v = $('#rec-video');
+          if (v.src && v.src.includes(encodeURIComponent(r.file))) stopRecPlayer();
+          await poll();
+          await loadRecs();
+        } finally {
+          delBtn.disabled = false;
+        }
+      },
+    }, 'Del');
     return h('li', {},
-      h('span', {}, `${start.toLocaleString()} · ${fmtDur(r.duration)} · ${fmtMB(r.size)}`),
+      h('span', {}, `${start.toLocaleString()} · ${fmtDur(r.duration)} · ${fmtSize(r.size)}`),
       h('button', { onclick: () => { const v = $('#rec-video'); v.hidden = false; v.src = '/api/recording?' + q; v.play().catch(() => {}); } }, 'Play'),
-      h('a', { href: '/api/recording?' + q + '&download=1' }, 'Save'));
+      h('a', { href: '/api/recording?' + q + '&download=1' }, 'Save'),
+      delBtn);
   }));
 }
 

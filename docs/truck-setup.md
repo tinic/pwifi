@@ -105,7 +105,7 @@ The cameras send 1280×720 H.265 (HEVC) at 30 fps. The web app selects the best 
 ## Recordings
 
 - **Where:** `/var/lib/pwifi/recordings/camN/` as crash-safe fragmented MP4 files, rotated every 10 minutes (`--record-segment-secs`).
-- **Retention:** kept for 24 hours by default; override with `--retain-hours <hours>` in `/etc/default/pwifi` (set `0` to disable recording).
+- **Retention & disk protection:** recordings are kept for 24 hours by default (`--retain-hours <hours>`, `0` disables recording), and the oldest recordings across all cameras are automatically pruned whenever disk usage reaches **80%**. You can also delete individual clips or clear recordings from the **Recordings** dialog in the web HUD.
 - **USB SSD:** mount it at `/var/lib/pwifi/recordings`.
 
 ## Multiple cameras

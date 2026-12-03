@@ -6,7 +6,7 @@ Everything ships as a **single statically linked Rust binary** (`pwifi`) with no
 
 - **Live browser viewer (port 80)** — single camera, picture-in-picture, multi-camera grid, mirror toggle, parking guide lines, and instant `<1 s` startup via cached GOP replay (native H.265 MSE over WebSocket, automatic on-demand H.264 fallback via `ffmpeg`, and native HLS for Safari).
 - **Optional monitor emulator** — talks directly to the camera on channel 14 so you can leave the original vendor screen unplugged.
-- **Continuous recording** — crash-safe 10-minute fragmented MP4 files with automatic 24-hour retention, playable and downloadable in the browser.
+- **Continuous recording** — crash-safe 10-minute fragmented MP4 files with automatic 24-hour retention plus automatic oldest-file cleanup at 80% disk usage, playable, downloadable, and clearable in the browser.
 - **RTSP server (port 8554)** — standard `rtsp://<host>:8554/cam1` HEVC stream for VLC, Home Assistant, Frigate, or any NVR.
 
 ## Requirements
