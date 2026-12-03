@@ -200,7 +200,7 @@ Body, 124 bytes, offsets counted from byte 24. The `searching` column applies be
 | +8 | u16 | `00 00` | `00 10` |
 | +10 | u16: µs until the camera's reply window | 4984 … 800 | 712 / 800 |
 | +12 | four bytes, zero | | |
-| +16 | image control: low nibble brightness, high nibble contrast, each 0–9 (5 = default; the camera applies changes live, about once a second). +17 is `05` searching, `15` linked. | `55 05` | `55 15` |
+| +16 | image control, a u32 (see "Image control" below); byte 0 is brightness/contrast, byte 1 is saturation plus the link/picture bits | `55 05 00 00` | `55 15 00 00` |
 | +20 | u32 µs timer | runs | runs |
 | +24 | `0d 00 00 50` | | |
 | +28 | link state (see above) | `00` | `03` |
@@ -214,6 +214,25 @@ Body, 124 bytes, offsets counted from byte 24. The `searching` column applies be
 | +48..+83 | 36-byte (288-bit) selective-ACK bitmap, aligned to `cursor & ~7`; bit `k` set = unit `(cursor & ~7) + k` received | | |
 
 The broadcast discovery frames that start a session use addr1 `01:00:00:00:00:00`, a pair ID of zero in addr2, and slot `c0`.
+
+### Image control (poll body +16)
+
+The camera firmware reads this 32-bit field once a second and applies it live to the sensor/ISP (the debug log prints `mars_SetBrightness`, `mars_SetContrast`, `mars_SetSaturation`, `mars_SetMirrorAndflip`, `smars_Hz_50_EN`). Bits, from the handler:
+
+| Bits | Meaning | Confidence |
+|---|---|---|
+| 0–3 | brightness, 0–9 (5 = default) | confirmed: `5` in both captures |
+| 4–7 | contrast, 0–9 (5 = default) | confirmed: `5` in both captures |
+| 8–11 | saturation, 0–9 (5 = default) | confirmed: `5` in both captures |
+| 12 | mirror / horizontal flip | tentative |
+| 13 | flip / vertical flip | tentative |
+| 14 | 50 Hz anti-flicker enable | tentative |
+| 15 | unknown flag | tentative |
+| 24–31 | a further control group (hue/EV-style), split into two nibbles | tentative |
+
+Only the low 12 bits (brightness, contrast, saturation) are confirmed, and all three read `5` throughout both captures. The observed field is `0x0555` while searching and `0x1555` once linked, so **bit 12 tracks the link state** in our data; whether bit 12 is really "mirror" or a separate linked indicator can't be told apart from captures where nothing moves. The mirror/flip/50 Hz/hue assignments above are read from the firmware handler, not seen changing on air. The receiver decodes only brightness and contrast from this field; see [the readout note below](#picture-settings-are-control-not-status).
+
+The levels 0–9 are mapped to the sensor with a step of 5 around a midpoint, so 5 is the neutral setting and 0/9 are the extremes. Values above 9 are rejected by the firmware with a `wrong` log line.
 
 ### Timing
 
@@ -253,14 +272,30 @@ Read from the camera firmware, which builds the whole body in one function, and 
 |---|---|
 | +2 | `01` while the solar panel reports sun (`SUN` in the firmware's debug output) |
 | +4 | u32: echo of the monitor's down-counter (poll body +32) |
-| +13 | index into the camera's transmit-rate table (`DSSS_1M`, …); mostly `09` |
+| +13 | index into the camera's transmit-rate table (below); mostly `09` = OFDM 36M |
 | +14, +15 | link states, `01 00` → `03 01` → `03 03` |
 | +48 | magic `78 56 34 12` |
 | +53 | echoed by the monitor at poll body +41 |
+| +54..+57 | u32 µs since the camera powered on (uptime); wraps at 2^32 µs ≈ 71.6 min |
 | +58..+70 | firmware version, NUL-padded |
 | +71 | **battery level**: `0` low … `3` full; `ff` until the camera has measured it |
 
-**Battery.** The camera reads its battery through an ADC but sends only the level, never the raw value. The firmware maps the reading to a level with some hysteresis: about 1280 and up is 3, 1200–1279 is 2, 1165–1199 is 1, 1135–1164 is 0, and below 1135 is 0 plus a "low bat" warning and a timer. The ADC-to-volt scale is not in the firmware. In both captures the level is `2` and the solar flag `0` throughout, so the level has not yet been seen to change on air.
+**Battery.** The camera reads its battery through an ADC but sends only the level, never the raw value. The firmware maps the reading to a level with some hysteresis: about 1280 and up is 3, 1200–1279 is 2, 1165–1199 is 1, 1135–1164 is 0, and below 1135 is 0 plus a "low bat" warning and a shutdown timer. The ADC-to-volt scale is not in the firmware. In both captures the level is `2` and the solar flag `0` throughout, so the level has not yet been seen to change on air.
+
+**Transmit rate (+13).** The index selects one of the camera's PHY rates, from the firmware's own name table:
+
+| Index | Rate | | Index | Rate |
+|---|---|---|---|---|
+| 0 | DSSS 1M | | 6 | OFDM 12M |
+| 1 | DSSS 2M | | 7 | OFDM 18M |
+| 2 | CCK 5.5M | | 8 | OFDM 24M |
+| 3 | CCK 11M | | 9 | OFDM 36M |
+| 4 | OFDM 6M | | 10 | OFDM 48M |
+| 5 | OFDM 9M | | 11 | OFDM 54M |
+
+This is the camera's own rate adaptation, so it reads as link quality from the camera's side. In both captures it sits at 9 (OFDM 36M) and drops to 8, 7, 6 and occasionally 2 (CCK 5.5M) under stress — the same 5.5M the camera falls back to in the stale-ACK retransmission loop.
+
+**Uptime (+54..57).** A free-running microsecond counter from power-on, confirmed to advance at exactly one second per second and never to run backwards within a capture. If it jumps backwards (outside the 71.6-minute wrap) the camera has rebooted — the firmware reboots itself after 10 s with no encoded frames, and has a "buffer need reset" path — so this distinguishes a camera reset from a radio dropout.
 
 **Monitor status (Mgmt subtype 11, 124-byte body)**:
 - a frame counter, a µs up-counter and a down-counter;
@@ -268,3 +303,44 @@ Read from the camera firmware, which builds the whole body in one function, and 
 - the video frame number;
 - two u16 packet counters that rise with the video data rate;
 - something that looks like a selective-ACK bitmap.
+
+## What else the firmware reveals
+
+The camera's application image (Mars SoC, app loaded at `0xA005C000`, firmware `V0.33-250220`) was disassembled to pin down the fields above. These are the other things it shows. Most are **not actionable from a passive receiver** — they describe what the monitor can *send* to the camera, or internal state that never leaves the chip — but they map out the protocol, so they are recorded here. Nothing in this section is used by the receiver, and using any of the monitor→camera parts would mean transmitting on channel 14.
+
+### Picture settings are control, not status
+
+Brightness, contrast, saturation, mirror/flip and the 50 Hz anti-flicker flag all arrive **from the monitor** in the poll's image-control field (above); the camera has no menu of its own. So the only way to change the real picture is to transmit polls, which this project does not do. The receiver instead reports the brightness and contrast a vendor monitor is sending (read-only, in `/api/status` and `pwifi listen`) and offers an on-screen brightness/contrast adjustment in the web player that is a CSS filter on the decoded video only — it changes nothing on the camera, in recordings or over RTSP.
+
+### The monitor → camera command set
+
+Beyond the per-frame link/ACK fields, the poll's control block carries a command byte (block +9, i.e. poll body +1). When it changes, the camera app dispatches one of these (names from the firmware's own log strings):
+
+| Code | Name | What it does |
+|---|---|---|
+| 1 | `RF_CMD_RATE_CONTROL` | set the PHY rate |
+| 2 | `RF_CMD_MCS_CONTROL` | set the MCS |
+| 4 | `RF_CMD_SYS_UPGRADE` | system upgrade |
+| 5 | `RF_CMD_SYS_REBOOT` | reboot the camera |
+| 6 | `RF_CMD_SYS_GETINFO` | request system info |
+| 8 | `RF_CMD_CHK_FW_MD5` | check firmware MD5 |
+| 9 | `RF_CMD_UPDATE_FW` | push a firmware image |
+
+On the application CPU most of these are just logged; the rate/MCS/reboot/upgrade actions are carried out by the separate BK7231 radio. Codes 8 and 9 set up a firmware transfer: the radio link has an **over-the-air firmware-update path** (the strings `TX FW ver`, `TX FW size`, `TX FW sign`, `TX FW md5`, `DISABLE/ENABLE_RESEND_EXTEND`), where the monitor sends a signed, MD5-checked image to the camera. None of this appears in our captures — the monitor never issues a command byte in them — and all of it is transmit-side, so it is documentation only.
+
+### Pairing and test modes
+
+- **Pairing** (`PAIR_FINISH`, `RF_TX_PAIR_FINISH`, `PAIR_FINISH`): the camera and monitor exchange MACs and a pair ID during a pairing step; afterwards the pair ID is what every frame carries in addr2. We only ever see already-paired traffic.
+- **FCC test mode** (`FCC test mode , Change CH to %d`, `Change MCS to %s`): a factory/compliance mode that lets an operator force a channel and MCS. Transmit-side, factory-only.
+- **Rate/link report** (`MCS(%d_%s) Seq:%d_%d TxT:%d PkT:%d TP:%d RP:%d PER:%d%% RATE:%d`): the radio logs throughput, packet error rate and the current rate on its own console — not on the air.
+
+### Internal telemetry (never transmitted)
+
+The firmware's debug console prints a lot that would be useful but is **not in any frame we receive**, so it can only be read over a wired/UART console on the camera itself:
+
+- **Encoder** (H.265/H.264): per-frame QP, frame type, PSNR, output size and PTS; a bitrate/GOP rate controller; "force I-frame"; stream-buffer-overflow and super-frame-drop warnings. The on-air `ADC:%d BAT_LV:%d SUN:%d` status line that first revealed the battery field also carries encoder QP, measured FPS, send-buffer fill and retransmit percentage — none of which are put into a frame.
+- **ISP / sensor**: gain, gamma, de-haze, exposure; a WDR (wide-dynamic-range) mode with a "Sony flag"; MIPI lane count and per-lane CRC/ECC/line-sync error counters; sensor mirror/flip state.
+- **Imaging accelerators**: separate VPU, JPEG, BGM (background-model) and NNA (neural) blocks with their own kick-off/finish/timeout counters and memory-trace dumps.
+- **Reliability**: watchdog and "buffer need reset" handling; the 10-second no-FPS reboot; `reboot!` and partition read/write/probe logs; an in-flight-backlog flow-control lock (backlog ≥ 801 units locks the buffer, a locked state over 3 s triggers a reset).
+
+The reboot path is the one internal behaviour that *is* observable passively, indirectly, through the camera-status uptime counter resetting (above).
