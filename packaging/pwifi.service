@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 # root: raw packet socket, iw monitor-mode setup on ch14, and binding port 80
 EnvironmentFile=-/etc/default/pwifi
-ExecStart=/opt/pwifi/pwifi run --port 80 --rtsp-port 8554 --data-dir /var/lib/pwifi $PWIFI_ARGS
+ExecStart=/usr/bin/pwifi run --port 80 --rtsp-port 8554 --data-dir /var/lib/pwifi $PWIFI_ARGS
 Restart=always
 RestartSec=2
 LimitNOFILE=4096
