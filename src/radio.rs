@@ -6,7 +6,7 @@ use crate::fmp4::{
     strip_start_code, us_to_90k, FragSample, SpsInfo,
 };
 use crate::proto;
-use crate::radiotap::{build_tx_radiotap, parse_radiotap};
+use crate::radiotap::{parse_radiotap, write_tx_radiotap};
 use crate::reasm::{CompletedFrame, ReasmStats, Reassembler};
 
 use bytes::Bytes;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -878,8 +878,9 @@ async fn recorder_task(
     }
 
     struct ActiveFile {
-        file: File,
+        file: BufWriter<File>,
         started_at: Instant,
+        last_flush: Instant,
         base_pts_90k: u64,
         seq: u32,
         vps: Vec<u8>,
@@ -911,7 +912,9 @@ async fn recorder_task(
         };
 
         if need_rotate {
-            active = None;
+            if let Some(mut af) = active.take() {
+                let _ = af.file.flush();
+            }
             if lf.frame.is_idr {
                 let vps = strip_start_code(&lf.frame.vps);
                 let sps = strip_start_code(&lf.frame.sps);
@@ -920,12 +923,14 @@ async fn recorder_task(
                     let fname = format!("{}.mp4", Local::now().format("%Y-%m-%d_%H-%M-%S"));
                     let path = dir.join(&fname);
                     match File::create(&path) {
-                        Ok(mut file) => {
+                        Ok(raw_file) => {
+                            let mut file = BufWriter::with_capacity(64 * 1024, raw_file);
                             let (init, _) = build_init_segment(vps, sps, pps);
                             if file.write_all(&init).is_ok() {
                                 active = Some(ActiveFile {
                                     file,
                                     started_at: now,
+                                    last_flush: now,
                                     base_pts_90k: lf.pts_90k,
                                     seq: 1,
                                     vps: lf.frame.vps.clone(),
@@ -955,6 +960,13 @@ async fn recorder_task(
             if let Err(e) = af.file.write_all(&frag) {
                 eprintln!("pwifi: recorder {} write error: {}", cam_name, e);
                 active = None;
+            } else if now.saturating_duration_since(af.last_flush) >= Duration::from_secs(2) {
+                if let Err(e) = af.file.flush() {
+                    eprintln!("pwifi: recorder {} flush error: {}", cam_name, e);
+                    active = None;
+                } else {
+                    af.last_flush = now;
+                }
             }
         }
     }
@@ -1135,17 +1147,31 @@ pub fn open_raw_socket(iface: &str) -> io::Result<RawFd> {
 }
 
 fn send_raw_frame(fd: RawFd, frame: &[u8], rate: Option<u8>) {
-    let rt = build_tx_radiotap(rate, 0);
-    let mut pkt = Vec::with_capacity(rt.len() + frame.len());
-    pkt.extend_from_slice(&rt);
-    pkt.extend_from_slice(frame);
+    let mut rt_buf = [0u8; 16];
+    let rt_len = write_tx_radiotap(&mut rt_buf, rate, 0);
+    let total = rt_len + frame.len();
+    let mut stack_buf = [0u8; 256];
+    let ptr = if total <= stack_buf.len() {
+        stack_buf[..rt_len].copy_from_slice(&rt_buf[..rt_len]);
+        stack_buf[rt_len..total].copy_from_slice(frame);
+        stack_buf.as_ptr()
+    } else {
+        // Fallback for unexpectedly large frames (polls are 148 B, CTS is 10 B).
+        let mut heap = Vec::with_capacity(total);
+        heap.extend_from_slice(&rt_buf[..rt_len]);
+        heap.extend_from_slice(frame);
+        unsafe {
+            let _ = libc::send(
+                fd,
+                heap.as_ptr() as *const libc::c_void,
+                heap.len(),
+                libc::MSG_DONTWAIT,
+            );
+        }
+        return;
+    };
     unsafe {
-        let _ = libc::send(
-            fd,
-            pkt.as_ptr() as *const libc::c_void,
-            pkt.len(),
-            libc::MSG_DONTWAIT,
-        );
+        let _ = libc::send(fd, ptr as *const libc::c_void, total, libc::MSG_DONTWAIT);
     }
 }
 
@@ -1155,9 +1181,16 @@ pub struct RadioConfig {
     pub emulate: Option<(Templates, EmulatorConfig)>,
 }
 
+struct RadioCam {
+    hub: Arc<CameraHub>,
+    reasm: Reassembler,
+    last_touch: Instant,
+    last_cam_status: Instant,
+}
+
 /// Main dedicated OS thread for single-adapter WiFi capture, monitor emulation, and reassembly.
 pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
-    let mut reasms: HashMap<String, Reassembler> = HashMap::new();
+    let mut cams: HashMap<[u8; 4], RadioCam> = HashMap::new();
     let mut emulator: Option<MonitorEmulator> = None;
     let mut applied_gen: u64 = 0;
 
@@ -1265,19 +1298,25 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
 
         while !state.shutdown.load(Ordering::Relaxed) && !fatal_err {
             sync_emulator(&mut emulator, &mut applied_gen);
-            let mut timeout_ms = IDLE_POLL_MS;
-            if let Some(ref mut emu) = emulator {
-                timeout_ms = emu.tick(Instant::now(), |frame, rate| {
+            let mut now = Instant::now();
+            let timeout_us: u64 = if let Some(ref mut emu) = emulator {
+                emu.tick(now, |frame, rate| {
                     send_raw_frame(fd, frame, rate);
-                });
-            }
+                })
+            } else {
+                (IDLE_POLL_MS as u64) * 1000
+            };
 
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            let ts = libc::timespec {
+                tv_sec: (timeout_us / 1_000_000) as _,
+                tv_nsec: ((timeout_us % 1_000_000) * 1000) as _,
+            };
+            let pr = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
             if pr < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::Interrupted {
@@ -1293,7 +1332,9 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                 continue;
             }
 
+            now = Instant::now();
             if pr > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let t_sec = now.saturating_duration_since(start_epoch).as_secs_f64();
                 loop {
                     let n = unsafe {
                         libc::recv(
@@ -1321,7 +1362,6 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                     let Some(rt) = parse_radiotap(pkt) else {
                         continue;
                     };
-                    let now = Instant::now();
 
                     if let Some(ref mut emu) = emulator {
                         emu.on_rx_frame(rt.frame, rt.is_tx_echo, now);
@@ -1333,8 +1373,10 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                         state.record_learned_monitor(ident);
                     }
                     if let Some(img) = proto::ImageSettings::from_poll(rt.frame) {
-                        // A vendor monitor polling one of our cameras.
-                        if let Some(hub) = state.hub_for_pair(&proto::pair_id_hex(rt.frame)) {
+                        let pk: [u8; 4] = rt.frame[proto::PAIR_ID].try_into().unwrap();
+                        if let Some(rc) = cams.get(&pk) {
+                            rc.hub.set_monitor_image(img, now);
+                        } else if let Some(hub) = state.hub_for_pair(&proto::pair_id_hex(rt.frame)) {
                             hub.set_monitor_image(img, now);
                         }
                         continue;
@@ -1351,42 +1393,47 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
                         rssi_window.push_back(dbm);
                     }
 
-                    let pair_id = proto::pair_id_hex(rt.frame);
-                    let hub = state.get_or_create_hub(&pair_id);
-                    if let Some(cs) = proto::CameraStatus::parse(rt.frame) {
-                        hub.set_camera_status(cs);
-                    }
-                    let reasm = reasms
-                        .entry(pair_id)
-                        .or_insert_with(|| Reassembler::new(cfg.hold));
+                    let pk: [u8; 4] = rt.frame[proto::PAIR_ID].try_into().unwrap();
+                    let rc = cams.entry(pk).or_insert_with(|| {
+                        let pair_id = proto::pair_id_hex(rt.frame);
+                        RadioCam {
+                            hub: state.get_or_create_hub(&pair_id),
+                            reasm: Reassembler::new(cfg.hold),
+                            last_touch: now - Duration::from_secs(1),
+                            last_cam_status: now - Duration::from_secs(1),
+                        }
+                    });
 
-                    let t_sec = now.saturating_duration_since(start_epoch).as_secs_f64();
+                    if now.saturating_duration_since(rc.last_cam_status) >= Duration::from_millis(250) {
+                        if let Some(cs) = proto::CameraStatus::parse(rt.frame) {
+                            rc.hub.set_camera_status(cs);
+                            rc.last_cam_status = now;
+                        }
+                    }
+
                     frames_out.clear();
-                    let units = reasm.add_packet(t_sec, rt.frame, &mut frames_out);
+                    let units = rc.reasm.add_packet(t_sec, rt.frame, &mut frames_out);
                     if units > 0 {
                         video_pkts += 1;
-                    } else {
-                        hub.touch_seen(now, &reasm.stats);
+                    } else if now.saturating_duration_since(rc.last_touch) >= Duration::from_millis(250) {
+                        rc.hub.touch_seen(now, &rc.reasm.stats);
+                        rc.last_touch = now;
                     }
 
                     for cf in frames_out.drain(..) {
-                        hub.push_frame(cf, &reasm.stats, now);
+                        rc.hub.push_frame(cf, &rc.reasm.stats, now);
                     }
                 }
             }
 
-            let now = Instant::now();
             if now.saturating_duration_since(last_flush) >= FLUSH_INTERVAL {
                 last_flush = now;
                 let t_sec = now.saturating_duration_since(start_epoch).as_secs_f64();
-                for (pair_id, reasm) in reasms.iter_mut() {
+                for rc in cams.values_mut() {
                     frames_out.clear();
-                    reasm.flush(t_sec, false, &mut frames_out);
-                    if !frames_out.is_empty() {
-                        let hub = state.get_or_create_hub(pair_id);
-                        for cf in frames_out.drain(..) {
-                            hub.push_frame(cf, &reasm.stats, now);
-                        }
+                    rc.reasm.flush(t_sec, false, &mut frames_out);
+                    for cf in frames_out.drain(..) {
+                        rc.hub.push_frame(cf, &rc.reasm.stats, now);
                     }
                 }
             }

@@ -157,32 +157,33 @@ pub fn parse_radiotap(pkt: &[u8]) -> Option<RadiotapInfo<'_>> {
     })
 }
 
-/// Build a transmit radiotap header with `F_TX_NOACK` set (prevents 8x hardware
-/// retries on unicast injected frames such as CTS).
-pub fn build_tx_radiotap(rate: Option<u8>, flags: u8) -> Vec<u8> {
+/// Write a transmit radiotap header with `F_TX_NOACK` set into a stack buffer
+/// (zero heap allocations). Returns the number of bytes written (10..=12).
+pub fn write_tx_radiotap(buf: &mut [u8; 16], rate: Option<u8>, flags: u8) -> usize {
     let mut present = RADIOTAP_TX_FLAGS;
-    let mut body = Vec::with_capacity(4);
+    let mut pos = RADIOTAP_MIN_LEN;
     if flags != 0 {
         present |= RADIOTAP_FLAGS;
-        body.push(flags);
+        buf[pos] = flags;
+        pos += 1;
     }
     if let Some(r) = rate {
         present |= RADIOTAP_RATE;
-        body.push(r);
+        buf[pos] = r;
+        pos += 1;
     }
-    if (body.len() & 1) != 0 {
-        body.push(0); // TX_FLAGS (u16) is 2-byte aligned
+    if ((pos - RADIOTAP_MIN_LEN) & 1) != 0 {
+        buf[pos] = 0; // TX_FLAGS (u16) is 2-byte aligned
+        pos += 1;
     }
-    body.extend_from_slice(&TX_FLAG_NOACK.to_le_bytes());
+    buf[pos..pos + 2].copy_from_slice(&TX_FLAG_NOACK.to_le_bytes());
+    pos += 2;
 
-    let total_len = (RADIOTAP_MIN_LEN + body.len()) as u16;
-    let mut out = Vec::with_capacity(total_len as usize);
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&total_len.to_le_bytes());
-    out.extend_from_slice(&present.to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    buf[0] = 0;
+    buf[1] = 0;
+    buf[2..4].copy_from_slice(&(pos as u16).to_le_bytes());
+    buf[4..8].copy_from_slice(&present.to_le_bytes());
+    pos
 }
 
 pub struct PcapRecord {

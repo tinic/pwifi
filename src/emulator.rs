@@ -599,8 +599,9 @@ impl MonitorEmulator {
         }
     }
 
-    /// Run one step of the monitor state machine when due. Returns the poll timeout hint in ms.
-    pub fn tick<F>(&mut self, now: Instant, mut send_fn: F) -> i32
+    /// Run one step of the monitor state machine when due.
+    /// Returns the exact poll timeout hint in microseconds (never busy-spins).
+    pub fn tick<F>(&mut self, now: Instant, mut send_fn: F) -> u64
     where
         F: FnMut(&[u8], Option<u8>),
     {
@@ -613,12 +614,11 @@ impl MonitorEmulator {
                 std::thread::sleep(BURST_GAP);
             }
             self.next_poll = Instant::now();
-            return 1;
+            return 500;
         }
 
         if self.phase == Phase::Linked
-            && now.saturating_duration_since(self.quiet_since).as_millis()
-                > QUIET_TIMEOUT.as_millis()
+            && now.saturating_duration_since(self.quiet_since) > QUIET_TIMEOUT
         {
             eprintln!("pwifi: emulator camera went quiet, searching again");
             self.phase = Phase::Search;
@@ -626,23 +626,25 @@ impl MonitorEmulator {
             self.rx_state = Received::default();
             self.last_linked_us = None;
             self.need_discovery = true;
-            return 1;
+            return 500;
         }
 
         if now < self.next_poll {
-            let rem_us = self.next_poll.saturating_duration_since(now).as_micros();
-            return if rem_us > 1000 { 1 } else { 0 };
+            let rem_us = self.next_poll.saturating_duration_since(now).as_micros() as u64;
+            return rem_us.clamp(100, 10_000);
         }
 
         if self.phase == Phase::Linked {
             let tx_clear = self.last_linked_us.is_none() || self.tx_done_us == self.last_linked_us;
-            let chan_quiet = now.saturating_duration_since(self.last_vid) >= CHANNEL_QUIET;
-            let wait_expired = now
-                .saturating_duration_since(self.last_linked_tx)
-                .as_millis()
-                >= MAX_TX_WAIT.as_millis();
+            let quiet_elapsed = now.saturating_duration_since(self.last_vid);
+            let chan_quiet = quiet_elapsed >= CHANNEL_QUIET;
+            let wait_expired = now.saturating_duration_since(self.last_linked_tx) >= MAX_TX_WAIT;
             if !(tx_clear && chan_quiet) && !wait_expired {
-                return 1; // let radio loop drain RX packets & TX echoes first
+                if !chan_quiet {
+                    let rem = CHANNEL_QUIET.saturating_sub(quiet_elapsed).as_micros() as u64;
+                    return rem.clamp(150, 1000);
+                }
+                return 500; // wait for TX-completion echo without spinning
             }
         }
 
@@ -668,26 +670,26 @@ impl MonitorEmulator {
                 self.cnt = self.cnt.wrapping_add(1);
                 self.n = self.n.wrapping_add(poll::SEQ_STEP);
                 self.next_poll = Instant::now() + SEARCH_PERIOD;
-                1
+                SEARCH_PERIOD.as_micros() as u64
             }
             Phase::Heard => {
                 let htmpl = self.tmap.heard.clone();
                 self.send_burst(&htmpl, &mut send_fn);
-                if now.saturating_duration_since(self.phase_at).as_millis()
-                    > HEARD_DWELL.as_millis()
-                {
+                let next_wait = if now.saturating_duration_since(self.phase_at) > HEARD_DWELL {
                     self.phase = Phase::Linked;
                     self.phase_at = Instant::now();
                     self.last_linked_us = None;
                     self.last_linked_tx = Instant::now();
-                    self.next_poll = Instant::now() + LINK_SETTLE;
+                    self.next_poll = self.last_linked_tx + LINK_SETTLE;
                     eprintln!("pwifi: emulator linked, polling and acking");
+                    LINK_SETTLE
                 } else {
                     self.next_poll = Instant::now() + SEARCH_PERIOD;
-                }
+                    SEARCH_PERIOD
+                };
                 self.cnt = self.cnt.wrapping_add(1);
                 self.n = self.n.wrapping_add(poll::SEQ_STEP);
-                1
+                next_wait.as_micros() as u64
             }
             Phase::Linked => {
                 let ack = self.rx_state.ack();
@@ -708,7 +710,7 @@ impl MonitorEmulator {
                 self.cnt = self.cnt.wrapping_add(1);
                 self.n = self.n.wrapping_add(poll::SEQ_STEP);
                 self.next_poll = self.last_linked_tx + Duration::from_micros(self.cfg.interval_us);
-                1
+                self.cfg.interval_us
             }
         }
     }

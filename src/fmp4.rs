@@ -470,7 +470,12 @@ pub fn build_media_fragment(
     base_decode_time_90k: u64,
     samples: &[FragSample<'_>],
 ) -> Vec<u8> {
-    let mut mdat_payload = Vec::new();
+    let est_mdat: usize = samples
+        .iter()
+        .flat_map(|s| s.nalus.iter())
+        .map(|n| n.len() + 4)
+        .sum();
+    let mut mdat_payload = Vec::with_capacity(est_mdat);
     let mut sample_sizes = Vec::with_capacity(samples.len());
     for s in samples {
         let sz = pack_hvcc_sample(s.nalus, &mut mdat_payload);

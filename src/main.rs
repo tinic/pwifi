@@ -116,7 +116,7 @@ enum Command {
     },
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     let cli = Cli::parse();
     let res = match cli.cmd {
