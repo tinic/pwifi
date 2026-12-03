@@ -443,6 +443,18 @@ function render() {
   $('#status-name').textContent = cur ? (cur.label || cur.name) : 'No camera';
   $('#status-meta').textContent = cur?.streaming ? `${Math.round(cur.fps)} fps` : cur?.online ? 'linked' : '';
 
+  // Camera battery pill (level from the camera's own status frames)
+  const bat = $('#hud-battery');
+  if (cur?.battery_level != null) {
+    $('#battery-cells').dataset.lvl = String(cur.battery_level);
+    $('#battery-sun').toggleAttribute('hidden', !cur.solar); // SVG has no .hidden property
+    $('#battery-text').textContent = cur.battery_level === 0 ? 'Low' : '';
+    bat.title = batteryText(cur);
+    bat.hidden = false;
+  } else {
+    bat.hidden = true;
+  }
+
   // Signal pill
   const sig = $('#hud-signal');
   if (lastRadio && lastRadio.rssi_dbm != null) {
@@ -646,9 +658,16 @@ function renderStats() {
     const rssi = lastRadio?.rssi_dbm != null ? ` · ${lastRadio.rssi_dbm} dBm` : '';
     const emu = lastRadio?.emulator ? ` · link ${lastRadio.emulator.phase}` : '';
     const rate = st.streaming ? ` · ${st.fps} fps (${st.kbps} kbps)` : '';
-    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online' : 'offline'}${rate}${rssi}${emu} · ` +
-      `${st.frames} frames · ${st.units_lost} lost · ${st.incomplete} damaged · ${st.idr} IDR`;
+    const bat = st.battery_level != null ? ` · ${batteryText(st)}` : '';
+    const fw = st.firmware ? ` · firmware ${st.firmware}` : '';
+    el.textContent = `${st.streaming ? 'streaming' : st.online ? 'online' : 'offline'}${rate}${rssi}${emu}${bat} · ` +
+      `${st.frames} frames · ${st.units_lost} lost · ${st.incomplete} damaged · ${st.idr} IDR${fw}`;
   }
+}
+
+function batteryText(st) {
+  const lvl = st.battery_level === 0 ? 'low' : `${st.battery_level}/${st.battery_max}`;
+  return `battery ${lvl}${st.solar ? ', sun on panel' : ''}`;
 }
 
 wakeHud();

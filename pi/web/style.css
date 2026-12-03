@@ -234,6 +234,46 @@ html, body {
 .bars[data-lvl="3"] i:nth-child(-n+3) { background: var(--ok); }
 .bars[data-lvl="4"] i:nth-child(-n+4) { background: var(--ok); }
 
+/* Camera battery: three cells inside an outline, level 0 (low) .. 3 (full) */
+.battery {
+  position: relative;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  height: 12px;
+  border: 1.5px solid rgba(255, 255, 255, 0.55);
+  border-radius: 3px;
+  margin-right: 3px;
+}
+.battery::after {
+  content: "";
+  position: absolute;
+  right: -4px;
+  top: 3px;
+  width: 2px;
+  height: 4px;
+  border-radius: 0 1px 1px 0;
+  background: rgba(255, 255, 255, 0.55);
+}
+.battery i {
+  display: block;
+  width: 4px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.12);
+}
+.battery[data-lvl="0"] { border-color: var(--bad); }
+.battery[data-lvl="1"] i:nth-child(-n+1) { background: var(--warn); }
+.battery[data-lvl="2"] i:nth-child(-n+2) { background: var(--ok); }
+.battery[data-lvl="3"] i:nth-child(-n+3) { background: var(--ok); }
+.sun {
+  width: 14px;
+  height: 14px;
+  fill: var(--warn);
+  stroke: var(--warn);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
 /* ---------------------------------------------------------------- bottom touch dock */
 #hud-dock {
   bottom: 0;

@@ -351,6 +351,7 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
     let end = Instant::now() + Duration::from_secs_f64(seconds.max(0.5));
     let mut buf = vec![0u8; 4096];
     let mut seen: HashMap<String, (u64, Vec<i8>)> = HashMap::new();
+    let mut cam_status: HashMap<String, proto::CameraStatus> = HashMap::new();
 
     while Instant::now() < end {
         let mut pfd = libc::pollfd {
@@ -390,6 +391,9 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
             };
             let a1 = proto::addr1_string(f);
             let pair = proto::pair_id_hex(f);
+            if let Some(cs) = proto::CameraStatus::parse(f) {
+                cam_status.insert(pair.clone(), cs);
+            }
             let key = format!("{} addr1={} pair={} len={}", tag, a1, pair, f.len());
             let entry = seen.entry(key).or_insert_with(|| (0, Vec::new()));
             entry.0 += 1;
@@ -426,6 +430,21 @@ fn cmd_listen(iface_opt: Option<&str>, seconds: f64) -> Result<(), String> {
                 .unwrap_or_default();
             println!("{:6}x {}{}", cnt, k, rssi_str);
         }
+    }
+    let mut pairs: Vec<_> = cam_status.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (pair, cs) in pairs {
+        let battery = cs
+            .battery_level
+            .map(|l| format!("{}/{}", l, proto::BATTERY_LEVEL_MAX))
+            .unwrap_or_else(|| "unknown".to_string());
+        println!(
+            "camera pair={} battery={} solar={} firmware={}",
+            pair,
+            battery,
+            if cs.solar { "yes" } else { "no" },
+            cs.firmware
+        );
     }
     Ok(())
 }

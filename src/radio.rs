@@ -103,6 +103,13 @@ pub struct CameraStatusJson {
     pub incomplete: u64,
     pub units_lost: u64,
     pub retrans: u64,
+    /// From the camera's status frames while it is online:
+    /// 0 (low) ..= `battery_max` (full); null while unknown.
+    pub battery_level: Option<u8>,
+    pub battery_max: u8,
+    /// The solar panel reports sun.
+    pub solar: Option<bool>,
+    pub firmware: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +153,8 @@ pub struct CameraHubInner {
     pub kbytes: u64,
     pub stats: ReasmStats,
     pub recent_frames: VecDeque<(Instant, usize)>,
+    /// Latest status frame from the camera.
+    pub camera_status: Option<proto::CameraStatus>,
 }
 
 pub struct CameraHub {
@@ -185,6 +194,7 @@ impl CameraHub {
                 kbytes: 0,
                 stats: ReasmStats::default(),
                 recent_frames: VecDeque::new(),
+                camera_status: None,
             }),
             rec_tx,
         }
@@ -194,6 +204,13 @@ impl CameraHub {
         if let Ok(mut g) = self.inner.write() {
             g.last_seen = now;
             g.stats = stats.clone();
+        }
+    }
+
+    /// Keep the latest battery level, solar flag and firmware the camera reported.
+    pub fn set_camera_status(&self, status: proto::CameraStatus) {
+        if let Ok(mut g) = self.inner.write() {
+            g.camera_status = Some(status);
         }
     }
 
@@ -351,6 +368,7 @@ impl CameraHub {
             (0.0, 0.0)
         };
         let info = g.sps_info.clone().unwrap_or_default();
+        let cam = g.camera_status.as_ref().filter(|_| online);
         CameraStatusJson {
             name: self.name.clone(),
             pair_id: self.pair_id.clone(),
@@ -370,6 +388,10 @@ impl CameraHub {
             incomplete: g.stats.broken,
             units_lost: g.stats.skipped_units,
             retrans: g.stats.retrans,
+            battery_level: cam.and_then(|c| c.battery_level),
+            battery_max: proto::BATTERY_LEVEL_MAX,
+            solar: cam.map(|c| c.solar),
+            firmware: cam.map(|c| c.firmware.clone()),
         }
     }
 }
@@ -932,6 +954,9 @@ pub fn run_radio_loop(state: Arc<AppState>, cfg: RadioConfig) {
 
                     let pair_id = proto::pair_id_hex(rt.frame);
                     let hub = state.get_or_create_hub(&pair_id);
+                    if let Some(cs) = proto::CameraStatus::parse(rt.frame) {
+                        hub.set_camera_status(cs);
+                    }
                     let reasm = reasms
                         .entry(pair_id)
                         .or_insert_with(|| Reassembler::new(cfg.hold));
